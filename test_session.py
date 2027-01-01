@@ -49,7 +49,7 @@ class PC:
     def send_audio(self, node, msg):
         if self.link_to(node):
             asyncio.get_running_loop().call_soon(session.receive, self.net[node], self.node, msg)
-    def lines(self): return self.hub.doc(P).get("transcript", type=Array).to_py()
+    def lines(self): return [l for l in self.hub.doc(P).get("transcript", type=Array).to_py() if isinstance(l, dict) and "k" in l]
 
 
 async def until(cond, what, t=20):
@@ -84,6 +84,8 @@ async def main():
     s.move("tiny", "a")                          # 내 PC로
     await until(lambda: len(a.lines()) >= 4, "내 PC로 옮기기")
     PC.people = 1                        # 상대가 나가도 내 이름은 그대로
+    for bad in ("x", None, {"at": "x"}, {"text": "k 없음", "at": 9e12, "end": 9e12}):  # 팀원의 앱이 잘못 적어도 이어서 받아쓴다
+        a.hub.doc(P).get("transcript", type=Array).append(bad)
     n = len(a.lines())
     await until(lambda: len(a.lines()) >= n + 2, "혼자 계속")
     assert all(l["who"] for l in a.lines())

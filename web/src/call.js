@@ -4,7 +4,7 @@ import { api, local } from "./data.js";
 
 const strip = (sdp) => sdp.split("\r\n").filter((l) => !/^a=(candidate|end-of-candidates)/.test(l)).join("\r\n");
 // 상대의 주소로 이 PC의 통로를 알려준다
-const via = (sdp, { ip, port }) => sdp.replace(/(m=audio[^]*?\r\n)(a=)/, `$1a=candidate:1 1 udp 1000 ${ip} ${port} typ host\r\n$2`);
+const via = (sdp, { ip, port }) => strip(String(sdp)).replace(/(m=audio[^]*?\r\n)(a=)/, `$1a=candidate:1 1 udp 1000 ${ip} ${port} typ host\r\n$2`);
 const send = (node, data) => api("call", { do: "signal", node, data });
 
 class Peer {

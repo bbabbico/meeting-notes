@@ -7,7 +7,6 @@ import asyncio, logging, struct
 
 log = logging.getLogger("net")
 ALPN = b"meeting-notes/1"
-MAX_FRAME = 64 * 2**20
 # 한국에서는 싱가포르가 가장 빠른데(116ms) 자동 선택은 미국 서부(240ms)를 골랐다. 먼저 싱가포르만 쓰고, 안 되면 전부
 NEAR = ["https://aps1-1.relay.n0.iroh.link./"]
 
@@ -17,13 +16,14 @@ class Link:
 
     def __init__(self, conn, bi):
         self.conn, self.tx, self.rx = conn, bi.send(), bi.recv()
+        self.max_message_size = 4096  # 팀원인지 확인되면 sync.py가 늘린다
 
     async def send(self, frame):
         await self.tx.write_all(struct.pack(">I", len(frame)) + frame)
 
     async def recv(self):
         n, = struct.unpack(">I", bytes(await self.rx.read_exact(4)))
-        if n > MAX_FRAME:
+        if n > self.max_message_size:
             raise ValueError("frame too big")
         return bytes(await self.rx.read_exact(n))
 

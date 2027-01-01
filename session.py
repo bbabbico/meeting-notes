@@ -9,6 +9,7 @@ import asyncio, json, logging, secrets, time
 from pycrdt import Array, Map
 
 from capture import SR, Capture
+import clean
 from lines import duplicates
 from recorder import Transcriber
 from sync import ROOM
@@ -72,7 +73,9 @@ class Listen:
         recent, n = [], len(lines)
         while n and len(recent) < 200:
             n -= 1
-            l = lines[n]
+            l = next(iter(clean.lines([lines[n]])), None)  # 팀원의 앱이 잘못 적은 줄 때문에 내 받아쓰기가 멎지 않게
+            if not l or not l["k"]:
+                continue
             if l["end"] < (time.time() - 60) * 1000:
                 break
             if l["k"] not in hidden:
@@ -95,6 +98,12 @@ class Listen:
         try:
             while not self.over:
                 self.cap.tick()
+                if self.cap.woke:  # 시각이 바뀌었으니 받아쓰는 쪽에도 새로 알린다
+                    self.cap.woke = False
+                    await asyncio.to_thread(self.cap.reopen, "mic", "pc")
+                    if self.link:
+                        self._send({"t": "cancel"})
+                    self.link = None
                 link = self.app.link_to(self.worker)
                 if link is not self.link:
                     self.link = link
@@ -130,7 +139,7 @@ class Work:
     """이 PC의 모델로 받아쓰고 있는 회의(남의 소리일 수 있다)."""
 
     def __init__(self, app, node, head):
-        if not ROOM.match(head["page"]) or not set(head["offsets"]) <= {"mic", "pc"} or head["engine"] not in app.engines:
+        if not ROOM.fullmatch(head["page"]) or not set(head["offsets"]) <= {"mic", "pc"} or head["engine"] not in app.engines:
             raise ValueError("bad session")
         self.app, self.node, self.id, self.page, self.began = app, node, head["s"], head["page"], float(head["began"])
         self.names = {t: str(head["names"].get(t, ""))[:20] for t in head["offsets"]}
@@ -160,8 +169,8 @@ class Work:
 
     def _write(self, line):
         lines = self.app.hub.doc(self.page).get("transcript", type=Array)
-        i = len(lines)
-        while i and lines[i - 1]["at"] > line["at"]:  # 두 트랙이 엇갈려 끝나도 말한 순서대로
+        i, at = len(lines), lambda l: clean.number(l.get("at"), -1) if isinstance(l, dict) else -1
+        while i and at(lines[i - 1]) > line["at"]:  # 두 트랙이 엇갈려 끝나도 말한 순서대로
             i -= 1
         lines.insert(i, line)
 

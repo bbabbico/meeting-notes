@@ -6,6 +6,8 @@
 import re
 from difflib import SequenceMatcher
 
+import clean
+
 NEAR = 2500  # PC마다 시계가 조금 다르고, 화상회의로 들린 말은 늦게 온다
 
 
@@ -40,8 +42,8 @@ def duplicates(session: str, lines: list[dict]) -> list[str]:
 def readable(lines: list[dict], hidden, edits=None) -> list[dict]:
     """보여줄 줄. 끊겼다 이어질 때 생긴 중복과 숨긴 줄을 빼고, 사람이 고친 것을 입혀 말한 순서로.
     transcript.js의 spoken과 같은 규칙이다. 한쪽을 고치면 다른 쪽도 고칠 것."""
-    edits, out = edits or {}, []
-    gone = {k for e in edits.values() for k in e.get("with") or []}
+    lines, edits, out = clean.lines(lines), clean.edits(edits or {}), []
+    gone = {k for e in edits.values() for k in e["with"]}
     for k, l in {l.get("k") or i: l for i, l in enumerate(lines)}.items():
         if k in edits:
             if edits[k]["text"]:

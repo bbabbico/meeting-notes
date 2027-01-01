@@ -1,10 +1,11 @@
 // 문서 연결(Yjs)과 화면에서 쓰는 작은 훅들
-import { useEffect, useReducer, useRef } from "react";
+import { useMemo, useEffect, useReducer, useRef } from "react";
 import * as Y from "yjs";
 import { WebsocketProvider } from "y-websocket";
 import { ko } from "@blocknote/core/locales";
 import { BlockNoteEditor } from "@blocknote/core";
 import { withCollaboration } from "@blocknote/core/yjs";
+import { cleanPerson, color } from "./clean.js";
 
 export function openRoom(name) {
   const doc = new Y.Doc();
@@ -19,9 +20,9 @@ export const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12))
 export const status = local.doc.getMap("s");
 
 export function useY(type) {
-  const [, redraw] = useReducer((n) => n + 1, 0);
+  const [n, redraw] = useReducer((n) => n + 1, 0);
   useEffect(() => { type.observe(redraw); redraw(); return () => type.unobserve(redraw); }, [type]);
-  return type.toJSON();
+  return useMemo(() => type.toJSON(), [type, n]); // 바뀌었을 때만 새로 읽는다. 긴 회의는 이 값만 수천 줄이다
 }
 
 export async function api(path, body) {
@@ -30,6 +31,9 @@ export async function api(path, body) {
   if (!r.ok) throw new Error(data.error);
   return data;
 }
+
+/** 다른 창을 보고 있으면 작업 표시줄만 깜빡인다 */
+export const blink = () => api("blink", {}).catch(() => {});
 
 // --- 나와 다른 사람들 ---
 const COLORS = ["#c4554d", "#b56523", "#937120", "#448361", "#337ea9", "#9065b0", "#b34584"];
@@ -59,15 +63,23 @@ export function usePeople() {
   const [, redraw] = useReducer((n) => n + 1, 0);
   useEffect(() => { workspace.awareness.on("change", redraw); return () => workspace.awareness.off("change", redraw); }, []);
   const seen = new Map();
-  for (const s of workspace.awareness.getStates().values())
-    if (s.user?.name && s.now) seen.set(s.user.id, { ...s.user, ...s.now, host: s.pc, said: s.said, me: s.user.id === me.id });
+  for (const s of workspace.awareness.getStates().values()) {
+    const p = cleanPerson(s);
+    if (p) seen.set(p.id, { ...p, me: p.id === me.id });
+  }
   return [...seen.values()].sort((a, b) => b.me - a.me || a.name.localeCompare(b.name));
 }
 
 // --- 문서 ---
 export const makeEditor = (room) => BlockNoteEditor.create(withCollaboration({
   dictionary: { ...ko, placeholders: { ...ko.placeholders, default: "내용을 쓰거나 '/'로 블록을 넣어 보세요" } },
-  collaboration: { fragment: room.doc.getXmlFragment("doc"), provider: room.provider, user: { ...me, name: me.name || "나" }, showCursorLabels: "always" },
+  collaboration: { fragment: room.doc.getXmlFragment("doc"), provider: room.provider, user: { ...me, name: me.name || "나" }, showCursorLabels: "always",
+    renderCursor: (u) => { // 기본 모양과 같지만, 팀원이 보낸 색과 이름을 거르고 쓴다
+      const el = (cls, ...kids) => { const e = document.createElement("span"); e.className = `bn-collaboration-cursor__${cls}`; e.append(...kids); return e; };
+      const name = el("label", typeof u.name === "string" ? u.name.slice(0, 20) : "팀원"), caret = el("caret", name);
+      caret.contentEditable = "false"; name.style.backgroundColor = caret.style.backgroundColor = color(u.color);
+      return el("base", "\u2060", caret, "\u2060");
+    } },
 }));
 
 const print = (blocks) => JSON.stringify(blocks.map(({ id, ...b }) => b));
@@ -76,6 +88,7 @@ const print = (blocks) => JSON.stringify(blocks.map(({ id, ...b }) => b));
 export function applySummary(editor, doc, { markdown, ai }) {
   const meta = doc.getMap("meta");
   const blocks = editor.tryParseMarkdownToBlocks(markdown);
+  for (let i = blocks.length; i--;) if (["image", "video", "audio", "file"].includes(blocks[i].type)) blocks.splice(i, 1); // 회의록에 쓸 일이 없고, 바깥으로 새는 길이 된다
   let todo = false; // AI가 형식을 바꿔 써도 "할 일" 아래 목록은 언제나 체크박스로
   for (const b of blocks) {
     if (b.type === "heading") todo = b.content.some((c) => c.text?.includes("할 일"));

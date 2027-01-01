@@ -1,5 +1,5 @@
 """회의록 앱. 창 + 이 PC 전용 웹서버(127.0.0.1) + P2P + 받아쓰기."""
-import asyncio, base64, hmac, json, logging, os, re, secrets, socket, sys, threading, time, urllib.parse
+import asyncio, base64, hmac, json, logging, logging.handlers, os, re, secrets, socket, sys, threading, time, urllib.parse, webbrowser
 from contextlib import suppress
 from pathlib import Path
 
@@ -11,6 +11,7 @@ from starlette.routing import Mount, Route, WebSocketRoute
 from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocketDisconnect
 
+import clean
 import connect_ai
 import session
 from call import Calls
@@ -30,8 +31,28 @@ log = logging.getLogger("app")
 
 def write_json(path, data):
     tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+        f.flush()
+        os.fsync(f.fileno())  # 쓰는 중에 전원이 나가도 빈 파일이 남지 않게
     os.replace(tmp, path)
+
+
+def read_config(path):
+    """팀 열쇠가 들어 있어 잃으면 팀에 다시 못 들어간다. 깨졌으면 지난번 것을 쓴다."""
+    for p in (path, path.with_suffix(".bak")):
+        try:
+            cfg = json.loads(p.read_text("utf-8"))
+            if not (cfg["node"] and any(t["id"] == cfg["current"] and len(base64.urlsafe_b64decode(t["key"])) == 32 for t in cfg["teams"])):
+                raise ValueError("팀을 찾을 수 없음")
+            return cfg
+        except FileNotFoundError:
+            continue
+        except Exception:
+            log.exception("설정을 읽을 수 없음: %s", p)
+            with suppress(OSError):
+                os.replace(p, p.with_suffix(f".broken{int(time.time())}"))
+    return None
 
 
 def xml_text(node, depth=0) -> str:
@@ -56,15 +77,14 @@ class App:
     def __init__(self):
         HOME.mkdir(parents=True, exist_ok=True)
         self.cfg_path, self.token = HOME / "config.json", secrets.token_urlsafe(24)
-        try:
-            self.cfg = json.loads(self.cfg_path.read_text("utf-8"))
-        except FileNotFoundError:
+        self.cfg = read_config(self.cfg_path)
+        if not self.cfg:
             self.cfg = {"node": secrets.token_hex(8), "teams": [self._team("내 회의록")]}
             self.cfg["current"] = self.cfg["teams"][0]["id"]
         if "net_secret" not in self.cfg:
             self.cfg["net_secret"] = Internet.new_secret().hex()
-            write_json(self.cfg_path, self.cfg)
-        self.hub = self.peers = self.peer_task = self.ai_timer = None
+        self.save_config()
+        self.hub = self.peers = self.peer_task = self.ai_timer = self.blinked = None
         models = HERE / "models" if (HERE / "models").exists() else HOME / "models"
         models.mkdir(exist_ok=True)
         self.model_ = Whisper(models)
@@ -79,6 +99,10 @@ class App:
     def _team(name, key=None, addrs=(), net=None):
         key = key or base64.urlsafe_b64encode(os.urandom(32)).decode()
         return {"id": team_id(key), "name": name, "key": key, "seeds": list(addrs), "net": [net] if net else []}
+
+    def save_config(self):
+        write_json(self.cfg_path, self.cfg)
+        write_json(self.cfg_path.with_suffix(".bak"), self.cfg)
 
     def _threadsafe(self, fn):
         return lambda *a: self.loop.call_soon_threadsafe(fn, *a)
@@ -110,7 +134,7 @@ class App:
     async def _watch_net(self, peers):
         """누구와 어떤 길로 이어졌는지, 어느 중계 서버를 쓰는지 화면에 알린다."""
         while True:
-            self.show(routes=peers.routes(), net={"on": bool(peers.net), "relay": peers.net and peers.net.relay})
+            self.show(routes=peers.routes(), net={"on": bool(peers.net), "relay": peers.net and peers.net.relay, "outdated": len(peers.outdated - peers.links.keys())})
             await asyncio.sleep(2)
 
     async def _run_peers(self, peers, hub):
@@ -161,9 +185,10 @@ class App:
 
     def listeners(self, page):
         """이 회의에 받아쓰기, 통화, 채팅으로 들어와 있는 사람 수"""
+        part = lambda s, k: s[k] if isinstance(s, dict) and isinstance(s.get(k), dict) else {}
         states = self.hub.aware["workspace"].states.values()
-        return len({s["user"]["id"] for s in states if s.get("user") and
-                    page in ((s.get("now") or {}).get("rec"), (s.get("now") or {}).get("call"), (s.get("said") or {}).get("page"))})
+        return len({str(part(s, "user").get("id")) for s in states if part(s, "user") and
+                    page in (part(s, "now").get("rec"), part(s, "now").get("call"), part(s, "said").get("page"))})
 
     def link_to(self, node):
         return self if node == self.cfg["node"] else self.peers.link_to(node)
@@ -189,10 +214,9 @@ class App:
 
     # --- 알림 ---
     def notify(self, title, text, page):
-        """다른 창을 보고 있을 때 윈도우 알림을 띄운다. 누르면 앱이 그 회의를 연다."""
-        if not self.window or not self.window.native:
-            return
-        import ctypes
+        """다른 창을 보고 있을 때만 윈도우 알림을 띄운다. 누르면 앱이 그 회의를 연다."""
+        if self.looking():
+            return False
         import clr
         clr.AddReference("System.Windows.Forms")
         from System import Action
@@ -214,8 +238,38 @@ class App:
                 form.FormClosed += lambda *_: self.tray.Dispose()
             self.tray_page, self.tray.Visible = page, True
             self.tray.ShowBalloonTip(8000, title, text, getattr(ToolTipIcon, "None"))
-            ctypes.windll.user32.FlashWindow(form.Handle.ToInt64(), True)  # 집중 모드로 알림이 막혀도 작업 표시줄은 깜빡인다
         form.BeginInvoke(Action(show))
+        self.blink(again=True)  # 집중 모드로 알림이 막혀도 작업 표시줄은 깜빡인다
+        return True
+
+    def blink(self, again=False):
+        """작업 표시줄의 앱 단추를 몇 번 깜빡이고 색을 남겨 둔다. 말이 이어질 때마다 깜빡이면 성가시므로, 앱을 다시 볼 때까지 한 번만."""
+        if self.looking() or self.blinked and not again:
+            return
+        import ctypes
+        from ctypes import wintypes as w
+        from System import Action
+        form, first, self.blinked = self.window.native, self.blinked is None, True
+
+        class Info(ctypes.Structure):
+            _fields_ = [("size", w.UINT), ("hwnd", w.HWND), ("flags", w.DWORD), ("count", w.UINT), ("every", w.DWORD)]
+
+        def show():
+            if first:
+                form.Activated += lambda *_: setattr(self, "blinked", False)
+                form.Resize += lambda *_: setattr(self, "blinked", False)  # 내렸다 바로 올리면 Activated가 안 온다
+            ctypes.windll.user32.FlashWindowEx(ctypes.byref(Info(ctypes.sizeof(Info), form.Handle.ToInt64(), 2, 4, 0)))  # 2 = 작업 표시줄만
+        form.BeginInvoke(Action(show))
+
+    def looking(self):
+        """앱 창이 맨 앞인가. 화면의 document.hasFocus()는 창을 내렸다 올리면 틀리므로 윈도우에 묻는다. 창이 없으면 알릴 곳도 없으니 참."""
+        import ctypes
+        from ctypes import wintypes as w
+        if not self.window or not self.window.native:
+            return True
+        user32, hwnd = ctypes.windll.user32, self.window.native.Handle.ToInt64()
+        user32.GetForegroundWindow.restype = w.HWND
+        return user32.GetForegroundWindow() == hwnd and not user32.IsIconic(w.HWND(hwnd))  # 막 내린 창도 한동안 맨 앞이라고 나온다
 
     def show_page(self, page):
         self.local["goto"] = page
@@ -232,11 +286,11 @@ class App:
         return name
 
     def pages(self):
-        pages = self.hub.doc("workspace").get("pages", type=Map).to_py()
-        names = self.hub.doc("workspace").get("groups", type=Map).to_py()
+        pages = clean.pages(self.hub.doc("workspace").get("pages", type=Map).to_py())
+        names = clean.groups(self.hub.doc("workspace").get("groups", type=Map).to_py())
         rows = [{"meeting_id": i, "title": p.get("title") or "제목 없음", "created": p.get("created", 0),
                  "group": (names.get(p.get("group")) or {}).get("name", "")}
-                for i, p in pages.items() if ROOM.match(i) and not p.get("trashed")]
+                for i, p in pages.items() if not p["trashed"]]
         return sorted(rows, key=lambda r: -r["created"])
 
 
@@ -254,6 +308,9 @@ def api(fn):
             return JSONResponse(await fn(request, await request.json() if request.method == "POST" else request.query_params))
         except (ValueError, KeyError, RuntimeError) as e:
             return JSONResponse({"error": str(e)}, 400)
+        except Exception:
+            log.exception("요청 처리 실패: %s", request.url.path)
+            return JSONResponse({"error": "처리하지 못했어요. 앱을 껐다 켜 보세요."}, 500)
     return wrapped
 
 
@@ -298,7 +355,7 @@ async def team(_, b):
             raise ValueError("없는 팀이에요")
     if target:
         app.cfg["current"] = target
-    write_json(app.cfg_path, app.cfg)
+    app.save_config()
     if target:
         await app.open_team()
     return {"ok": True}
@@ -372,7 +429,12 @@ async def find(_, b):
 
 @api
 async def notify(_, b):
-    app.notify(str(b["title"])[:60], str(b["text"])[:200], str(b["page"]))
+    return {"away": app.notify(str(b["title"])[:60], str(b["text"])[:200], str(b["page"]))}
+
+
+@api
+async def blink(_, b):
+    app.blink()
     return {"ok": True}
 
 
@@ -440,7 +502,7 @@ async def ai_summary(request, b):
 async def ws(sock):
     room, origin = sock.path_params["room"], urllib.parse.urlsplit(sock.headers.get("origin", "")).netloc
     ok = hmac.compare_digest((sock.cookies.get("mn") or "").encode(), app.token.encode())
-    if not ok or origin != sock.headers.get("host") or not ROOM.match(room):
+    if not ok or origin != sock.headers.get("host") or not ROOM.fullmatch(room):
         return await sock.close(4403)
     await sock.accept()
     hub = app.hub
@@ -469,7 +531,8 @@ async def index(request):
     return await StaticFiles(directory=HERE / "web/dist").get_response("index.html", request.scope)
 
 
-CSP = b"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src https: data: blob:; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; frame-ancestors 'none'"
+# 바깥 그림을 막는다: 그림 주소에 회의 내용을 실어 밖으로 빼내는 수법(특히 AI가 속았을 때)이 통하지 않게
+CSP = b"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; frame-ancestors 'none'"
 
 
 def with_headers(inner):
@@ -485,7 +548,7 @@ def with_headers(inner):
 web = with_headers(Starlette(routes=[
     Route("/", index), WebSocketRoute("/ws/{room}", ws),
     Route("/api/state", state), Route("/api/team", team, methods=["POST"]),
-    Route("/api/record", record, methods=["POST"]), Route("/api/find", find, methods=["POST"]), Route("/api/notify", notify, methods=["POST"]), Route("/api/call", call, methods=["POST"]), Route("/api/switch", switch, methods=["POST"]), Route("/api/worker", worker, methods=["POST"]), Route("/api/model", model, methods=["POST"]), Route("/api/connect-ai", connect, methods=["POST"]),
+    Route("/api/record", record, methods=["POST"]), Route("/api/find", find, methods=["POST"]), Route("/api/notify", notify, methods=["POST"]), Route("/api/blink", blink, methods=["POST"]), Route("/api/call", call, methods=["POST"]), Route("/api/switch", switch, methods=["POST"]), Route("/api/worker", worker, methods=["POST"]), Route("/api/model", model, methods=["POST"]), Route("/api/connect-ai", connect, methods=["POST"]),
     Route("/api/ai/meetings", ai_meetings), Route("/api/ai/meeting", ai_meeting),
     Route("/api/ai/summary", ai_summary, methods=["POST"]),
     Mount("/", StaticFiles(directory=HERE / "web/dist", check_dir=False)),
@@ -513,6 +576,14 @@ async def main(sock, ready):
     await serving
 
 
+def open_link(url, *_, open=webbrowser.open, **__):
+    """문서 속 링크는 웹과 메일만 연다. ms-settings: 같은 주소는 윈도우 프로그램을 실행시킬 수 있다."""
+    if urllib.parse.urlsplit(url).scheme.lower() in ("http", "https", "mailto"):
+        return open(url)
+    log.warning("열지 않은 링크: %.100r", url)
+    return False
+
+
 def suppress_all(fn):
     try:
         fn()
@@ -520,12 +591,18 @@ def suppress_all(fn):
         log.exception("모델 준비 실패")
 
 
+def alert(text):
+    import ctypes
+    ctypes.windll.user32.MessageBoxW(0, text, "회의록", 0x40)
+
+
 def run():
     if "--disconnect-ai" in sys.argv:  # 제거 프로그램이 부른다
         connect_ai.connect(entry=None)
         return
     HOME.mkdir(parents=True, exist_ok=True)
-    logging.basicConfig(level=logging.INFO, filename=HOME / "app.log", encoding="utf-8", format="%(asctime)s %(name)s %(message)s")
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s",
+                        handlers=[logging.handlers.RotatingFileHandler(HOME / "app.log", maxBytes=2**20, backupCount=1, encoding="utf-8")])
     for noisy in ("websockets", "uvicorn", "httpx2", "httpx"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     sock = socket.socket()
@@ -533,20 +610,30 @@ def run():
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
         sock.bind(("127.0.0.1", UI_PORT))
     except OSError:
-        import ctypes
-        ctypes.windll.user32.MessageBoxW(0, "회의록 앱이 이미 켜져 있어요.", "회의록", 0x40)
-        return
+        return alert("회의록 앱이 이미 켜져 있어요.")
     ready = threading.Event()
-    thread = threading.Thread(target=lambda: asyncio.run(main(sock, ready)))
+
+    def serve():
+        try:
+            asyncio.run(main(sock, ready))
+        except Exception:
+            log.exception("앱이 멈춤")
+            if not ready.is_set():
+                alert(f"앱을 켜지 못했어요. 이 파일을 보내 주시면 원인을 찾을 수 있어요.\n{HOME / 'app.log'}")
+                os._exit(1)
+    thread = threading.Thread(target=serve)
     thread.start()
-    if not ready.wait(30):
-        os._exit(1)
+    ready.wait()
     url = f"http://127.0.0.1:{UI_PORT}/?k={app.token}"
     if "--no-window" in sys.argv:  # 테스트용
         print(url, flush=True)
         thread.join()
         return
+    # 창을 내려 두면 5분 뒤부터 타이머가 느려져 팀원에게 나갔다 들어온 것처럼 보인다
+    os.environ["WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"] = " ".join(filter(None, [os.environ.get("WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS"),
+        "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-backgrounding-occluded-windows"]))
     import webview
+    webbrowser.open = open_link  # pywebview가 새 창 링크를 여기로 넘긴다
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
     app.window = webview.create_window("회의록", url, width=1280, height=820, min_size=(760, 520), text_select=True)
     webview.start(private_mode=False, storage_path=str(HOME / "webview"))

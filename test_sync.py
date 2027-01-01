@@ -1,7 +1,8 @@
 """앱 여러 개를 띄워 P2P 동기화를 확인. 실행: .venv\\Scripts\\python test_sync.py"""
-import asyncio, base64, os, tempfile
+import asyncio, base64, json, os, tempfile
 from pathlib import Path
 from pycrdt import Map, Text
+from websockets.asyncio.client import connect
 from sync import Conn, Hub, Peers, make_invite, read_invite
 
 KEY = base64.urlsafe_b64encode(os.urandom(32)).decode()
@@ -79,6 +80,18 @@ async def main():
         await asyncio.sleep(1.5)
         assert not bad.peers.links and str(bad.text()) == ""
         assert "zzz" not in a.hub.doc("workspace").get("nodes", type=Map).to_py()
+        # 팀 키로 만든 인사를 엿들어 다시 보내는 것만으로는 팀원이 못 된다. 확인 전에는 큰 메시지도 안 받는다
+        async with connect(f"ws://127.0.0.1:{a.peers.port}") as ws:
+            n = os.urandom(12)
+            await ws.send(n + a.peers.hello.encrypt(n, json.dumps({"node": "replay", "v": 2, "nonce": "00" * 32}).encode(), None))
+            await asyncio.sleep(.5)
+            assert "replay" not in a.peers.links
+            await ws.send(b"x" * 10000)
+            await asyncio.wait_for(ws.wait_closed(), 5)
+        # 팀원의 앱이 주소록을 잘못 적어도 연결 기능은 계속된다
+        a.hub.doc("workspace").get("nodes", type=Map).update({"evil": {"addrs": 5}, "evil2": None})
+        await asyncio.sleep(2.5)
+        assert "ccc" in a.peers.links and not a.task.done()
         # local 방은 밖으로 안 나간다
         a.hub.doc("local").get("s", type=Map)["secret"] = 1
         await asyncio.sleep(.5)

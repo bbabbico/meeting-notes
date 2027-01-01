@@ -2,20 +2,26 @@
 
 - 방(room) 하나 = Y.Doc 하나. "workspace"는 회의 목록, 12자리 id는 회의 하나, "local"은 이 PC 전용.
 - 앱 사이 통신은 팀 키로 암호화(AES-GCM). 키가 없으면 읽지도, 끼어들지도 못한다.
+  연결할 때마다 양쪽이 낸 난수로 새 열쇠를 만들고 메시지에 번호를 매기므로, 엿들은 것을 다시 보내도 통하지 않는다.
 """
 import asyncio, base64, hashlib, json, logging, os, re, socket, time
 from pathlib import Path
 
+from cryptography.hazmat.primitives import hashes
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from pycrdt import (Awareness, Doc, Map, create_awareness_message, create_sync_message,
                     create_update_message, handle_sync_message, read_message)
 from websockets.asyncio.client import connect
 from websockets.asyncio.server import serve
 
+import clean
+
 log = logging.getLogger("sync")
-ROOM = re.compile(r"^(workspace|local|[a-z0-9]{12})$")
+ROOM = re.compile(r"(workspace|local|[a-z0-9]{12})")
 BEACON_PORT = 47601
 MAX_FRAME = 64 * 2**20
+HELLO_FRAME, WAITING = 4096, 32  # 팀원인지 확인하기 전에는 작은 인사만, 한꺼번에 이만큼만 상대한다
 
 
 class Conn:
@@ -49,7 +55,7 @@ class Hub:
     def doc(self, name) -> Doc:
         if name in self.docs:
             return self.docs[name]
-        if not ROOM.match(name):
+        if not ROOM.fullmatch(name):
             raise ValueError(f"bad room {name!r}")
         doc, path = Doc(), self.folder / f"{name}.ydoc"
         if name != "local" and path.exists():
@@ -174,13 +180,38 @@ def read_invite(code: str) -> dict:
         raise ValueError("초대 코드가 잘렸거나 잘못됐어요") from None
 
 
+class Outdated(Exception):
+    """상대가 예전 버전이라 이 방식으로 말할 수 없다"""
+
+
+class Secure:
+    """한 연결에서만 쓰는 암호화. 보낸 순서가 곧 번호라서 빠지거나 되풀이된 메시지는 풀리지 않는다."""
+
+    def __init__(self, team_key: bytes, caller: str, answerer: str, nonces: bytes, calling: bool):
+        keys = HKDF(hashes.SHA256(), 64, salt=nonces, info=f"meeting-notes 2|{caller}|{answerer}".encode()).derive(team_key)
+        mine, theirs = (keys[:32], keys[32:]) if calling else (keys[32:], keys[:32])
+        self.tx, self.rx, self.sent, self.got = AESGCM(mine), AESGCM(theirs), 0, 0
+
+    def seal(self, room: str, msg: bytes) -> bytes:
+        self.sent += 1
+        return self.tx.encrypt(self.sent.to_bytes(12, "big"), bytes([len(room)]) + room.encode() + msg, None)
+
+    def open(self, frame) -> tuple[str, bytes]:
+        self.got += 1
+        data = self.rx.decrypt(self.got.to_bytes(12, "big"), frame, None)
+        n = data[0]
+        return data[1:1 + n].decode(), data[1 + n:]
+
+
 class Peers:
     """같은 팀의 다른 앱을 찾아 연결하고 Hub끼리 이어 준다."""
 
     def __init__(self, hub: Hub, key: str, node: str, port: int, seeds=(), on_change=lambda n: None, on_audio=lambda node, msg: None, on_call=lambda node, msg: None,
                  host="0.0.0.0", beacon=True, net=None, net_seeds=()):
         self.hub, self.node, self.port, self.host = hub, node, port, host
-        self.box, self.team = AESGCM(base64.urlsafe_b64decode(key)), team_id(key)
+        self.key, self.team = base64.urlsafe_b64decode(key), team_id(key)
+        self.hello = AESGCM(self.key)
+        self.waiting, self.outdated = 0, set()  # 확인 중인 연결 수, 예전 버전을 쓰는 앱
         self.seeds, self.on_change, self.beacon = {tuple(s) for s in seeds}, on_change, beacon
         self.on_audio, self.on_call = on_audio, on_call
         self.net, self.net_seeds = net, set(net_seeds)  # 인터넷 연결(net.Internet)과 초대한 앱의 id
@@ -191,7 +222,7 @@ class Peers:
 
     async def run(self):
         try:
-            async with serve(self._accept, self.host, self.port, max_size=MAX_FRAME) as server:
+            async with serve(self._accept, self.host, self.port, max_size=HELLO_FRAME) as server:
                 self.port = server.sockets[0].getsockname()[1]
                 nodes = self.hub.doc("workspace").get("nodes", type=Map)
                 me = {"addrs": my_addresses() if self.host == "0.0.0.0" else [self.host], "port": self.port, **({"net": self.net.id} if self.net else {})}
@@ -240,9 +271,9 @@ class Peers:
     async def _dial_loop(self, nodes):
         while True:
             addrs = set(self.seeds)
-            for node, n in nodes.to_py().items():
+            for node, n in clean.nodes(nodes.to_py()).items():
                 if node != self.node and node not in self.links:
-                    addrs |= {(str(a), int(n["port"])) for a in n.get("addrs", [])}
+                    addrs |= set(n["addrs"])
             now = time.monotonic()
             for a in addrs:
                 if self.who.get(a) not in self.links and self.next_try.get(a, 0) <= now:
@@ -256,7 +287,7 @@ class Peers:
         """같은 네트워크에서 못 찾은 앱에 인터넷으로 건다. 잠깐 기다려 가까운 길이 먼저 잡히게 한다."""
         await asyncio.sleep(5)
         while True:
-            ids = {(None, i) for i in self.net_seeds} | {(node, str(n["net"])) for node, n in nodes.to_py().items() if n.get("net")}
+            ids = {(None, i) for i in self.net_seeds} | {(node, n["net"]) for node, n in clean.nodes(nodes.to_py()).items() if n["net"]}
             now = time.monotonic()
             for node, i in ids if self.net.ep else ():
                 if i != self.net.id and node not in self.links and self.who.get(i) not in self.links and self.next_try.get(i, 0) <= now:
@@ -282,40 +313,59 @@ class Peers:
 
     async def _dial(self, addr):
         try:
-            async with connect(f"ws://{addr[0]}:{addr[1]}", open_timeout=4, max_size=MAX_FRAME, proxy=None) as ws:
+            async with connect(f"ws://{addr[0]}:{addr[1]}", open_timeout=4, max_size=HELLO_FRAME, proxy=None) as ws:
                 await self._talk(ws, dialed=True, addr=addr)
         except (OSError, TimeoutError):
             pass  # 상대가 꺼져 있음. 다음 차례에 다시
         except Exception as e:
             log.info("연결 실패 %s: %r", addr, e)
 
-    def _seal(self, room: str, msg: bytes) -> bytes:
-        nonce = os.urandom(12)
-        return nonce + self.box.encrypt(nonce, bytes([len(room)]) + room.encode() + msg, None)
-
-    def _open(self, frame) -> tuple[str, bytes]:
-        data = self.box.decrypt(frame[:12], frame[12:], None)
-        n = data[0]
-        return data[1:1 + n].decode(), data[1 + n:]
+    async def _greet(self, ws, dialed, addr) -> tuple[str, "Secure"]:
+        """서로 팀 키를 가졌는지 확인하고 이 연결만의 열쇠를 만든다.
+        인사말은 엿들어 다시 보낼 수 있으므로, 새 열쇠로 잠근 확인 메시지까지 받아야 팀원으로 본다."""
+        mine, n = os.urandom(32), os.urandom(12)
+        await ws.send(n + self.hello.encrypt(n, json.dumps({"node": self.node, "v": 2, "nonce": mine.hex()}).encode(), None))
+        frame = await ws.recv()
+        d = self.hello.decrypt(frame[:12], frame[12:], None)
+        if d[:1] == b"\0":  # 0.7.0까지의 인사말
+            raise Outdated(json.loads(d[1:])["node"])
+        d = json.loads(d)
+        other, theirs = str(d["node"]), bytes.fromhex(d["nonce"])
+        if addr:
+            self.who[addr] = other
+        if other == self.node:
+            return other, None
+        if len(theirs) != 32:
+            raise ValueError("bad nonce")
+        pair, nonces = ((self.node, other), mine + theirs) if dialed else ((other, self.node), theirs + mine)
+        box = Secure(self.key, *pair, nonces, dialed)
+        await ws.send(box.seal("", b"ok"))
+        if box.open(await ws.recv()) != ("", b"ok"):
+            raise ValueError("bad confirm")
+        return other, box
 
     async def _talk(self, ws, dialed, addr=None):
         conn = other = voice = None
+        if not dialed and self.waiting >= WAITING:
+            return
+        self.waiting += not dialed
         try:
-            await ws.send(self._seal("", json.dumps({"node": self.node}).encode()))
-            room, msg = self._open(await asyncio.wait_for(ws.recv(), 10))
-            other = json.loads(msg)["node"]
-            if addr:
-                self.who[addr] = other
+            try:
+                other, box = await asyncio.wait_for(self._greet(ws, dialed, addr), 10)
+            finally:
+                self.waiting -= not dialed
             if other == self.node:
                 self.next_try[addr] = float("inf")  # 내 주소였음
                 return
+            self.outdated.discard(other)
+            getattr(ws, "protocol", ws).max_message_size = MAX_FRAME
             # 서로 동시에 걸었으면 양쪽이 똑같이 고르도록, id가 작은 쪽이 건 연결만 남긴다
             dialer, old = (self.node if dialed else other), self.links.get(other)
             if old and old[1] != dialer and old[1] == min(self.node, other):
                 return
 
             async def send(room, m):
-                await ws.send(self._seal(room, m))
+                await ws.send(box.seal(room, m))
             conn = Conn(send)
             self.links[other] = (ws, dialer, conn)
             self.hub.add(conn)
@@ -329,15 +379,17 @@ class Peers:
                 if conn.writer.done():
                     break
                 try:
-                    room, msg = self._open(frame)
+                    room, msg = box.open(frame)
                     if room == "audio":
                         self.on_audio(other, msg)
                     elif room == "call":
                         self.on_call(other, msg)
                     else:
                         self.hub.receive(conn, room, msg)
-                except (ValueError, KeyError, TypeError) as e:
+                except (ValueError, KeyError, TypeError, AttributeError) as e:
                     log.warning("무시한 메시지: %s", e)
+        except Outdated as e:
+            self.outdated.add(str(e))
         except Exception as e:  # 키가 다르거나(InvalidTag) 연결이 끊김
             log.info("연결 종료: %r", e)
         finally:
@@ -357,7 +409,7 @@ class Peers:
             def datagram_received(self, data, addr):
                 try:
                     team, node, port = data.decode().split("|")[1:]
-                    if team == me.team and node != me.node and node not in me.links:
+                    if team == me.team and node != me.node and node not in me.links and len(me.seeds) < 200:
                         me.seeds.add((addr[0], int(port)))
                 except ValueError:
                     pass

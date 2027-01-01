@@ -1,17 +1,20 @@
 import "pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css";
 import "@blocknote/mantine/style.css";
 import "./style.css";
-import { useEffect, useRef, useState } from "react";
+import { Component, useEffect, useMemo, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BlockNoteView } from "@blocknote/mantine";
+import { SuggestionMenuController, getDefaultReactSlashMenuItems } from "@blocknote/react";
+import { filterSuggestionItems } from "@blocknote/core/extensions";
 import {
   RiAddLine, RiCloseLine, RiMicLine, RiSparkling2Line,
   RiStopFill, RiTeamLine, RiExpandUpDownLine, RiSideBarLine, RiLogoutBoxRLine, RiMicOffLine, RiVolumeUpLine, RiVolumeMuteLine, RiPhoneLine, RiPhoneFill, RiCheckLine, RiFileCopyLine, RiPencilLine, RiSendPlane2Fill, RiChat3Line,
 } from "react-icons/ri";
 import { useCall } from "./call.js";
+import { cleanDone, cleanEdits, cleanLines, cleanPages } from "./clean.js";
 import { Avatar, Item, MeetingList, Menu, titleOf } from "./sidebar.jsx";
 import { clock, copyMeeting, lineText, paragraphs, say, spoken } from "./transcript.js";
-import { announce, api, local, makeEditor, me, newId, openRoom, pages, rename, setActivity, setPC, status, useInbox, usePeople, useY, workspace } from "./data.js";
+import { announce, api, blink, local, makeEditor, me, newId, openRoom, pages, rename, setActivity, setPC, status, useInbox, usePeople, useY, workspace } from "./data.js";
 
 const dark = matchMedia("(prefers-color-scheme: dark)");
 
@@ -26,7 +29,7 @@ function doing(p, all, page) {
 }
 
 function App() {
-  const all = useY(pages), s = useY(status), people = usePeople();
+  const all = cleanPages(useY(pages)), s = useY(status), people = usePeople();
   const [page, setPage] = useState(localStorage.getItem("page"));
   const [dialog, setDialog] = useState(me.name ? null : "name");
   const [side, setSide] = useState(true), [panel, setPanel] = useState(true);
@@ -62,21 +65,17 @@ function App() {
 
   // 누군가 받아쓰거나 통화하고 있는 회의
   const live = new Set(people.flatMap((p) => [p.rec, p.call]).filter((id) => id && all[id] && !all[id].trashed));
-  const [news, setNews] = useState([]), seen = useRef({ live: new Set(), ended: {} });
+  const seen = useRef({ live: new Set(), ended: {} });
   useEffect(() => {
     const { live: before, ended } = seen.current, now = Date.now();
     for (const id of before) if (!live.has(id)) ended[id] = now;
     for (const id of live) {
       if (before.has(id) || now - (ended[id] ?? 0) < 60000) continue; // 잠깐 끊겼다 이어진 것은 알리지 않는다
-      const inIt = people.filter((p) => p.rec === id || p.call === id), who = inIt.find((p) => !p.me);
-      if (!who || inIt.some((p) => p.me)) continue;
-      const what = who.rec === id ? "회의를" : "통화를";
-      setNews((n) => [...n.filter((x) => x.id !== id), { id, name: who.name, what }]);
-      if (!document.hasFocus()) api("notify", { title: `${who.name} 님이 ${what} 시작했어요`, text: `${titleOf(all[id])} · 누르면 들어가요`, page: id }).catch(() => {});
+      const inIt = people.filter((p) => p.rec === id || p.call === id);
+      if (inIt.length && !inIt.some((p) => p.me)) blink(); // 알림 창은 채팅에만 띄운다
     }
     seen.current.live = live;
   }, [[...live].join(), people.length]);
-  const shown = news.filter((n) => live.has(n.id) && n.id !== current);
   useEffect(() => { if (s.goto) { go(s.goto); status.delete("goto"); } }, [s.goto]); // 윈도우 알림을 눌렀다
 
   // 내가 들어가 있는 회의에서 누가 채팅을 쳤다. 그 목록이 안 보이는 상태면 알려준다
@@ -88,10 +87,10 @@ function App() {
       const first = !(p.id in heard.current);
       heard.current[p.id] = m.at;
       if (first && Date.now() - m.at > 15000 || ![current, rec?.page, callPage].includes(m.page)) continue;
-      if (!document.hasFocus()) api("notify", { title: `${p.name} (채팅)`, text: m.text, page: m.page }).catch(() => {});
-      else if (m.page !== current || !panel) {
+      const away = api("notify", { title: `${p.name} (채팅)`, text: m.text, page: m.page }).then((r) => r.away, () => false);
+      if (m.page !== current || !panel) {
         setChats((c) => [...c.filter((x) => x.id !== p.id), { id: p.id, name: p.name, ...m }]);
-        setTimeout(() => setChats((c) => c.filter((x) => x.at !== m.at)), 12000);
+        away.then((a) => setTimeout(() => setChats((c) => c.filter((x) => x.at !== m.at)), a ? 120000 : 12000)); // 다른 창을 보고 있었으면 돌아와서도 보이게
       }
     }
   }, [people.map((p) => p.said?.at).join()]);
@@ -151,6 +150,7 @@ function App() {
                 <span><b>{p.ai.name}{!p.me && ` · ${p.name}`}</b><small>{all[p.ai.page] && p.ai.page !== current ? `${titleOf(all[p.ai.page])} ` : ""}{p.ai.act}</small></span></div>
             ))}
             {s.offline && <p className="hint">{s.offline}</p>}
+            {s.net?.outdated > 0 && <p className="hint">예전 버전을 쓰는 팀원 {s.net.outdated}명과는 연결되지 않아요. 최신 버전으로 올려 달라고 해 주세요.</p>}
           </section>
         </aside>
       )}
@@ -183,8 +183,8 @@ function App() {
           {current && <button className="text" title="내 받아쓰기를 멈추고 나가요. 다른 사람은 계속할 수 있어요." onClick={leave}><RiLogoutBoxRLine />나가기</button>}
         </header>
         {current ? (
-          <Page key={current} id={current} p={all[current]} update={update} open={open} onType={onType} panel={panel} people={people}
-            rec={s.rec} local={s} run={run} mic={mic} setMic={setMic} inCall={call.on} live={call.live} jump={jump?.page === current ? jump : null} other={other} otherTitle={other && titleOf(all[other])} leaveCall={leaveCall} go={go} onAI={() => setDialog("ai")} />
+          <Guard key={current} text="이 회의를 여는 데 문제가 생겼어요."><Page key={current} id={current} p={all[current]} update={update} open={open} onType={onType} panel={panel} people={people}
+            rec={s.rec} local={s} run={run} mic={mic} setMic={setMic} inCall={call.on} live={call.live} jump={jump?.page === current ? jump : null} other={other} otherTitle={other && titleOf(all[other])} leaveCall={leaveCall} go={go} onAI={() => setDialog("ai")} /></Guard>
         ) : (
           <div className="empty"><h1>{list.length ? "회의를 골라 주세요" : "첫 회의를 만들어 보세요"}</h1>
             <p>받아적은 말과 함께 쓰는 문서가 한곳에 모여요.</p><button className="primary" onClick={() => create()}><RiAddLine />새 회의</button></div>
@@ -194,17 +194,12 @@ function App() {
       {dialog === "name" && <NameDialog onClose={() => setDialog(null)} />}
       {dialog === "team" && team && <TeamDialog team={team} net={s.net} routes={s.routes ?? {}} people={people} reload={loadTeam} onClose={() => setDialog(null)} />}
       {dialog === "ai" && <AIDialog onClose={() => setDialog(null)} />}
-      {shown.length + unread.length > 0 && (
+      {unread.length > 0 && (
         <div className="news" role="status">
           {unread.map((c) => (
             <div key={"chat" + c.id}><RiChat3Line /><span><b>{c.name}</b><small className="said">{c.text}</small></span>
               <button className="primary" onClick={() => { setPanel(true); if (c.page !== current) go(c.page); }}>보기</button>
               <button className="icon show" aria-label="알림 닫기" onClick={() => setChats((x) => x.filter((y) => y.at !== c.at))}><RiCloseLine /></button></div>
-          ))}
-          {shown.map((n) => (
-            <div key={n.id}><i className="dot" /><span><b>{n.name}</b> 님이 {n.what} 시작했어요<small>{titleOf(all[n.id])}</small></span>
-              <button className="primary" onClick={() => go(n.id)}>들어가기</button>
-              <button className="icon show" aria-label="알림 닫기" onClick={() => setNews((x) => x.filter((y) => y.id !== n.id))}><RiCloseLine /></button></div>
           ))}
         </div>
       )}
@@ -237,7 +232,7 @@ function Opened({ id, p, update, open, onType, panel, people, rec, local, run, o
   useEffect(() => { const f = () => setTheme(dark.matches ? "dark" : "light"); dark.addEventListener("change", f); return () => dark.removeEventListener("change", f); }, []);
 
   // AI가 고치는 중이면 알리고, 다 쓰면 어디를 썼는지 잠깐 칠한다
-  const done = useY(room.doc.getMap("meta")).ai, working = people.filter((x) => x.ai?.edit && x.ai.page === id);
+  const done = cleanDone(useY(room.doc.getMap("meta")).ai), working = people.filter((x) => x.ai?.edit && x.ai.page === id);
   useEffect(() => {
     if (!done?.at || Date.now() - done.at > 10000) return;
     const t = setTimeout(() => {
@@ -297,7 +292,10 @@ function Opened({ id, p, update, open, onType, panel, people, rec, local, run, o
             <Item onClick={() => copyAs("doc")}>정리한 문서</Item><Item onClick={() => copyAs("said")}>받아쓴 글</Item><Item onClick={() => copyAs("both")}>둘 다</Item>
           </Menu>}
           <div onKeyDown={(e) => { if (!e.ctrlKey && !e.metaKey && (e.key.length === 1 || ["Enter", "Backspace", "Delete", "Process"].includes(e.key))) typed(); }} onInput={typed}>
-            <BlockNoteView editor={editor} theme={theme} />
+            <BlockNoteView editor={editor} theme={theme} slashMenu={false}>
+              <SuggestionMenuController triggerCharacter="/" getItems={async (q) => filterSuggestionItems(
+                getDefaultReactSlashMenuItems(editor).filter((i) => !["image", "video", "audio", "file"].includes(i.key)), q)} />
+            </BlockNoteView>
           </div>
         </div>
       </div>
@@ -385,8 +383,8 @@ function Chat({ id, doc, onType, sent }) {
 
 function Transcript({ id, room, rec, local, people, run, onAI, onType, mic, setMic, inCall, live, jump, other, otherTitle, leaveCall, go }) {
   const raw = useY(room.doc.getArray("transcript")), hidden = useY(room.doc.getMap("hidden"));
-  const editMap = room.doc.getMap("edits"), edits = useY(editMap), [editing, setEditing] = useState(null), [copied, copy] = useCopied();
-  const lines = paragraphs(spoken(raw, hidden, edits)), erased = Object.keys(edits).filter((k) => !edits[k].text);
+  const editMap = room.doc.getMap("edits"), fixes = useY(editMap), [editing, setEditing] = useState(null), [copied, copy] = useCopied();
+  const edits = useMemo(() => cleanEdits(fixes), [fixes]), lines = useMemo(() => paragraphs(spoken(raw, hidden, edits)), [raw, hidden, edits]), erased = Object.keys(edits).filter((k) => !edits[k].text);
   const names = [...new Set([...people.map((p) => p.name), ...lines.map((l) => l.who), "외부"].filter(Boolean))];
   const box = useRef(null), stick = useRef(true);
   const [picked, setPicked] = useState(localStorage.getItem("model")), [pc, setPC] = useState(localStorage.getItem("pc") === "1");
@@ -398,6 +396,13 @@ function Transcript({ id, room, rec, local, people, run, onAI, onType, mic, setM
   const value = mine ? `${mine.engine}@${mine.worker}` : usable.includes(picked) ? picked : usable[0];
   const split = (v) => { const [engine, worker] = v.split("@"); return { engine, worker }; };
   useEffect(() => { if (stick.current && !editing) box.current.scrollTop = box.current.scrollHeight; }, [raw.length]); // 고치는 중에는 밀지 않는다
+  const voices = useRef(new Set());
+  useEffect(() => { // 남이 한 말이 새로 적혔다. 화상회의 소리(외부)는 지금 그 창을 보고 있을 테니 뺀다
+    const fresh = cleanLines(raw).filter((l) => l.k && !voices.current.has(l.k));
+    fresh.forEach((l) => voices.current.add(l.k));
+    // 혼자 녹음한 말에는 이름이 없다. 내가 녹음 중이면 내 말이고, 아니면 남의 말이다
+    if (fresh.some((l) => l.src === "mic" && (l.who || !mine) && l.who !== me.name && Date.now() - l.end < 60000)) blink();
+  }, [raw]);
   useEffect(() => {
     if (jump?.kind !== "said") return;
     const el = [...box.current.querySelectorAll("p[data-k]")].find((x) => x.dataset.k.split(" ").includes(jump.k));
@@ -418,6 +423,21 @@ function Transcript({ id, room, rec, local, people, run, onAI, onType, mic, setM
       onChange={(e) => { const on = e.target.checked; if (mine) run(api("switch", { track: "pc", on })); setPC(on); localStorage.setItem("pc", on ? "1" : "0"); }} />
       <span>외부 사람 말도 적기<small>{outside ? `${outside.name} 님이 이미 듣고 있어요.` : "앱을 안 쓰는 화상회의 상대의 말을 이 PC의 소리로 들어요. 한 명만 켜면 돼요."}</small></span></label>
   );
+  // 팀원이 움직일 때마다 다시 그리지 않는다. 긴 회의는 수천 줄이다
+  const said = useMemo(() => lines.map((l) => {
+      const who = people.find((p) => p.name === l.who);
+      if (editing === l.key) return <EditLine key={l.key} {...{ l, names }} edits={editMap} close={() => setEditing(null)} />;
+      return (
+        <p key={l.key} data-k={l.ks.join(" ")} onDoubleClick={() => l.ks[0] && setEditing(l.key)}>
+          <time>{l.who && <b style={{ color: who?.color ?? (l.who === "외부" ? "var(--blue)" : undefined) }}>{l.who}</b>}{clock(l.at)}
+            {l.chat && <i>채팅</i>}{l.edit && <i title={`${l.edit.by} 님이 고침`}>고침</i>}
+            <span className="tools">
+              {l.ks[0] && <button className="icon show" aria-label="고치기" title="고치기 (두 번 누르기)" onClick={() => setEditing(l.key)}><RiPencilLine /></button>}
+              <button className="icon show" aria-label="이 줄 복사" title="복사" onClick={() => run(copy(l.key, () => navigator.clipboard.writeText(lineText(l))))}>{copied === l.key ? <RiCheckLine /> : <RiFileCopyLine />}</button>
+            </span></time>{l.text}
+        </p>
+      );
+    }), [lines, editing, copied, people.map((p) => p.name + p.color).join()]);
   return (
     <aside className="panel" aria-label="받아쓰기">
       <div className="setup">
@@ -458,20 +478,7 @@ function Transcript({ id, room, rec, local, people, run, onAI, onType, mic, setM
           <button className="text" onClick={() => run(copy("all", () => navigator.clipboard.writeText(lines.map(lineText).join("\n"))))}>{copied === "all" ? <><RiCheckLine />복사됨</> : <><RiFileCopyLine />전체 복사</>}</button></div>
       )}
       <div className="lines" ref={box} onScroll={(e) => { const b = e.currentTarget; stick.current = b.scrollHeight - b.scrollTop - b.clientHeight < 40; }}>
-        {lines.length ? lines.map((l) => {
-          const who = people.find((p) => p.name === l.who);
-          if (editing === l.key) return <EditLine key={l.key} {...{ l, names }} edits={editMap} close={() => setEditing(null)} />;
-          return (
-            <p key={l.key} data-k={l.ks.join(" ")} onDoubleClick={() => l.ks[0] && setEditing(l.key)}>
-              <time>{l.who && <b style={{ color: who?.color ?? (l.who === "외부" ? "var(--blue)" : undefined) }}>{l.who}</b>}{clock(l.at)}
-                {l.chat && <i>채팅</i>}{l.edit && <i title={`${l.edit.by} 님이 고침`}>고침</i>}
-                <span className="tools">
-                  {l.ks[0] && <button className="icon show" aria-label="고치기" title="고치기 (두 번 누르기)" onClick={() => setEditing(l.key)}><RiPencilLine /></button>}
-                  <button className="icon show" aria-label="이 줄 복사" title="복사" onClick={() => run(copy(l.key, () => navigator.clipboard.writeText(lineText(l))))}>{copied === l.key ? <RiCheckLine /> : <RiFileCopyLine />}</button>
-                </span></time>{l.text}
-            </p>
-          );
-        }) : <p className="hint">{mine ? "말을 하면 한 문장이 끝날 때마다 여기에 떠요." : "누가 언제 무슨 말을 했는지 여기에 적혀요. 각자 자기 PC에서 참여하면 이름이 붙어요. 소리는 저장되지 않아요. 마이크를 못 쓰면 아래에 글로 써도 돼요."}{pc && !mine && " 외부 사람에게는 받아쓴다고 미리 알려 주세요."}</p>}
+        {lines.length ? said : <p className="hint">{mine ? "말을 하면 한 문장이 끝날 때마다 여기에 떠요." : "누가 언제 무슨 말을 했는지 여기에 적혀요. 각자 자기 PC에서 참여하면 이름이 붙어요. 소리는 저장되지 않아요. 마이크를 못 쓰면 아래에 글로 써도 돼요."}{pc && !mine && " 외부 사람에게는 받아쓴다고 미리 알려 주세요."}</p>}
       </div>
       <Chat id={id} doc={room.doc} onType={onType} sent={() => { stick.current = true; }} />
       {lines.length > 0 && <p className="tip">클로드나 ChatGPT에 <b>“회의록 정리해줘”</b>라고 하면 왼쪽 문서에 정리돼요. <button onClick={onAI}>AI 연결하기</button></p>}
@@ -568,4 +575,14 @@ function AIDialog({ onClose }) {
   );
 }
 
-createRoot(document.getElementById("root")).render(<App />);
+/** 한 곳이 잘못돼도 화면 전체가 하얗게 되지 않게 막는다 */
+class Guard extends Component {
+  state = {};
+  static getDerivedStateFromError(error) { return { error }; }
+  componentDidCatch(error) { console.error(error); }
+  render() {
+    return this.state.error ? <div className="empty" role="alert"><h1>{this.props.text}</h1><p>적어 둔 내용은 이 PC에 그대로 있어요.</p><button className="primary" onClick={() => location.reload()}>다시 열기</button></div> : this.props.children;
+  }
+}
+
+createRoot(document.getElementById("root")).render(<Guard text="화면을 그리다 문제가 생겼어요."><App /></Guard>);

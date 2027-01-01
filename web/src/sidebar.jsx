@@ -4,6 +4,7 @@ import {
   RiAddLine, RiArrowGoBackLine, RiArrowRightSLine, RiCheckboxMultipleLine, RiCheckLine, RiCloseLine, RiDeleteBinLine, RiEditLine,
   RiFileTextLine, RiFolderAddLine, RiFolderLine, RiFolderOpenLine, RiFolderReduceLine, RiMoreLine, RiSearchLine, RiSparkling2Line,
 } from "react-icons/ri";
+import { cleanGroups } from "./clean.js";
 import { api, groups, newId, pages, useY, workspace } from "./data.js";
 
 const DAY = 86400000;
@@ -70,7 +71,7 @@ function Results({ found, go, all, names }) {
 }
 
 export function MeetingList({ all, current, people, live, go, create }) {
-  const names = useY(groups);
+  const names = cleanGroups(useY(groups));
   const [q, setQ] = useState(""), [found, setFound] = useState(null);
   const [folded, setFolded] = useState(() => new Set(JSON.parse(localStorage.getItem("folded") || "[]")));
   const [menu, setMenu] = useState(null); // {at, page} 또는 {at, group}

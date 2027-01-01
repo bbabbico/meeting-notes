@@ -8,6 +8,9 @@ import numpy as np
 
 log = logging.getLogger("capture")
 SR = 16000
+SLEPT, LOST = 30, 4  # 이만큼(초) 시간이 건너뛰면 절전이었던 것, 이만큼 소리가 안 오면 마이크가 빠진 것
+
+_audio = threading.Lock()
 
 
 class Capture:
@@ -17,6 +20,7 @@ class Capture:
         self.base = dict.fromkeys(tracks, 0)
         self.peak, self.mic_from, self.errors, self.stream = 0.0, 0, {}, None
         self.on, self.turn = dict.fromkeys(tracks, False), dict.fromkeys(tracks, 0)
+        self.seen, self.fed, self.woke = time.time(), time.monotonic(), False
         for t in tracks:
             self.switch(t, t in on)
 
@@ -29,9 +33,12 @@ class Capture:
             self.turn[t] += 1  # 전에 열던 스레드는 번호가 달라졌으니 스스로 멈춘다
             self.errors.pop(t, None)
             if t == "mic":
-                self.peak, self.mic_from = 0.0, self.total("mic")
+                self.peak, self.mic_from, self.fed = 0.0, self.total("mic"), time.monotonic()
         if not on:
             return self._close_mic() if t == "mic" else None
+        self._open(t)
+
+    def _open(self, t):
         fake = os.environ.get(f"MEETING_NOTES_FAKE_{t.upper()}")  # 테스트용 wav
         target, args = (self._fake, (t, self.turn[t], fake)) if fake else (self._mic if t == "mic" else self._pc, (self.turn[t],))
         threading.Thread(target=target, args=args, daemon=True).start()
@@ -53,10 +60,32 @@ class Capture:
     def _lag(self, t):
         return int((time.time() - self.began) * SR) - self.total(t)
 
+    def _skip_sleep(self):
+        """절전에서 깨어났으면 잠든 시간을 없던 셈 친다. 안 그러면 몇 시간치 침묵이 메모리에 쌓인다."""
+        now = time.time()
+        if now - self.seen > SLEPT:
+            self.began += now - self.seen
+            self.woke = True
+        self.seen = now
+
+    def reopen(self, *tracks):
+        """장치를 다시 연다(절전 뒤나 뽑혔다 꽂힌 뒤)."""
+        for t in tracks:
+            with self.lock:
+                if not self.on.get(t) or self.stopping.is_set():
+                    continue
+                self.turn[t] += 1
+                self.fed = time.monotonic()
+            self._open(t)
+
     def _push(self, t, turn, x):
         with self.lock:
             if not self._live(t, turn):
                 return
+            self._skip_sleep()
+            if t == "mic":
+                self.fed = time.monotonic()
+                self.errors.pop("mic", None)
             gap = self._lag(t) - len(x)
             if gap > .3 * SR:  # 장치를 여는 동안이나 소리가 없던 동안은 침묵으로 채워 시각을 맞춘다
                 self.data[t] += bytes(gap * 2)
@@ -67,10 +96,15 @@ class Capture:
     def tick(self):
         """소리를 안 주는 장치가 있어도 두 트랙이 함께 나아가게 한다."""
         with self.lock:
+            self._skip_sleep()
+            lost = self.on.get("mic") and not self.stopping.is_set() and time.monotonic() - self.fed > LOST
             for t in self.data:
                 keep = SR if self.on[t] else 0  # 켜진 장치의 소리는 조금 늦게 올 수 있다
                 if not self.stopping.is_set() and self._lag(t) > keep * 1.5:
                     self.data[t] += bytes(int(self._lag(t) - keep) * 2)
+        if lost and not _audio.locked():  # 여는 중이면 기다린다
+            self.errors["mic"] = "마이크 소리가 끊겼어요. 연결을 확인해 주세요. 다시 연결하면 이어서 적어요."
+            self.reopen("mic")
 
     def read(self, t, start, n) -> bytes:
         with self.lock:
@@ -90,15 +124,22 @@ class Capture:
     def _mic(self, turn):
         try:
             import sounddevice as sd
-            stream = sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=SR // 10,
-                                    callback=lambda data, *_: self._push("mic", turn, data[:, 0]))
-            self.stream = stream
-            stream.start()
-            if not self._live("mic", turn):  # 여는 사이에 껐다
-                stream.close()
+            with _audio:  # 목록을 새로 읽는 동안 다른 스레드가 장치를 열고 있으면 죽는다
+                if not self._live("mic", turn):
+                    return
+                self._close_mic()
+                if turn > 1:  # 처음이 아니면 장치 목록을 새로 읽는다. 안 그러면 새로 꽂은 마이크를 모른다
+                    sd._terminate()
+                    sd._initialize()
+                stream = sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=SR // 10,
+                                        callback=lambda data, *_: self._push("mic", turn, data[:, 0]))
+                self.stream = stream
+                stream.start()
+                if not self._live("mic", turn):  # 여는 사이에 껐다
+                    stream.close()
         except Exception:
             log.exception("마이크 열기 실패")
-            if self._live("mic", turn):
+            if self._live("mic", turn) and "mic" not in self.errors:
                 self.errors["mic"] = "마이크를 열 수 없어요. 연결과 Windows 마이크 권한을 확인해 주세요."
 
     def _pc(self, turn):

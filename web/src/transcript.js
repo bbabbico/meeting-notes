@@ -1,8 +1,11 @@
 // 받아쓴 글 다루기: 보여줄 줄 고르기, 사람이 고친 것 입히기, 복사
 // lines.py의 readable과 같은 규칙이다. 한쪽을 고치면 다른 쪽도 고칠 것
 
+import { cleanEdits, cleanLines } from "./clean.js";
+
 /** edits = {k: {text, who, with: [함께 합쳐 고친 줄], by}}. 원본은 그대로 두고 위에 덧씌우므로 언제든 되돌릴 수 있다 */
 export function spoken(raw, hidden, edits) {
+  raw = cleanLines(raw); edits = cleanEdits(edits);
   const gone = new Set(Object.values(edits).flatMap((e) => e.with ?? []));
   const once = new Map(raw.map((l, i) => [l.k ?? i, l]));
   return [...once].flatMap(([k, l]) => {
