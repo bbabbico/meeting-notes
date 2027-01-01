@@ -163,7 +163,7 @@ class Transcriber(threading.Thread):
         self.at = dict(offsets)
         self.buf = {t: np.zeros(0, np.float32) for t in offsets}
         self.pc, self.pc_at = np.zeros(0, np.float32), self.at.get("pc", 0)  # 되울림 비교용 최근 PC 소리
-        self.final = False
+        self.final, self.heard_pc, self.quiet = False, False, set()  # quiet: 되울림 비교에만 쓰고 적지 않는 트랙
 
     def feed(self, track, pcm: bytes):
         self.q.put((track, np.frombuffer(pcm, "<i2").astype(np.float32) / 32768))
@@ -193,6 +193,7 @@ class Transcriber(threading.Thread):
         for t, parts in new.items():
             self.buf[t] = np.concatenate([self.buf[t], *parts])
             if t == "pc":
+                self.heard_pc = self.heard_pc or "pc" not in self.quiet and any(p.any() for p in parts)
                 self.pc = np.concatenate([self.pc, *parts])
                 extra = max(0, len(self.pc) - 120 * SR)
                 self.pc, self.pc_at = self.pc[extra:], self.pc_at + extra
@@ -208,7 +209,7 @@ class Transcriber(threading.Thread):
         cut, spoken = find_cut(speech, len(window), self.final and len(window) == len(buf), **self.model.cut)
         if not cut or t == "mic" and "pc" in self.at and not self.final and self.pc_at + len(self.pc) < self.at[t] + cut:
             return None  # 아직이거나, 비교할 PC 소리가 덜 왔다
-        return self.at[t], t, cut, [s for s in speech if s["start"] < cut] if spoken else []
+        return self.at[t], t, cut, [s for s in speech if s["start"] < cut] if spoken and t not in self.quiet else []
 
     def _loop(self, model):
         from faster_whisper.vad import VadOptions

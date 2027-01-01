@@ -39,10 +39,12 @@ class PC:
     def __init__(self, net, node, model="ready"):
         self.net, self.node, self.model = net, node, {"state": model}
         self.engines = {"tiny": FakeWhisper(), "whisper": FakeWhisper()}
+        self.calls = type("C", (), {"on": False})()
         self.hub, self.listen, self.work, self.state = Hub(Path(tmp) / node), None, None, {}
         net[node] = self
     def show(self, **v): self.state.update(v)
-    def listeners(self, page): return 2
+    people = 2
+    def listeners(self, page): return self.people
     def link_to(self, node): return self.net["links"].get(frozenset((self.node, node)))
     def send_audio(self, node, msg):
         if self.link_to(node):
@@ -81,6 +83,10 @@ async def main():
     assert b.work is None
     s.move("tiny", "a")                          # 내 PC로
     await until(lambda: len(a.lines()) >= 4, "내 PC로 옮기기")
+    PC.people = 1                        # 상대가 나가도 내 이름은 그대로
+    n = len(a.lines())
+    await until(lambda: len(a.lines()) >= n + 2, "혼자 계속")
+    assert all(l["who"] for l in a.lines())
     s.stop()
     await until(lambda: s.task.done(), "끝내기")
     assert a.state["rec"] is None and a.work is None

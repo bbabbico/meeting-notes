@@ -13,6 +13,7 @@ from starlette.websockets import WebSocketDisconnect
 
 import connect_ai
 import session
+from call import Calls
 from lines import readable
 from net import Internet
 from recorder import Tiny, Whisper
@@ -67,6 +68,7 @@ class App:
         models.mkdir(exist_ok=True)
         self.model_ = Whisper(models)
         self.engines = {"tiny": Tiny(HERE / "engines" / "tiny"), "whisper": self.model_}
+        self.calls = Calls(self, my_addresses)
         self.listen = self.work = None  # 이 PC가 듣는 회의 / 이 PC의 모델로 받아쓰는 회의
         self.loop, self.quit = None, None
         self.model = {"state": "ready" if self.model_.path.exists() else "missing"}
@@ -98,7 +100,7 @@ class App:
         internet = self.cfg.get("internet", True) and not os.environ.get("MEETING_NOTES_NO_INTERNET")
         net = Internet(bytes.fromhex(self.cfg["net_secret"]), self.cfg.get("relay")) if internet else None
         self.peers = Peers(self.hub, t["key"], self.cfg["node"], PEER_PORT, t["seeds"],
-                           on_change=self.on_links, on_audio=lambda node, msg: session.receive(self, node, msg),
+                           on_change=self.on_links, on_audio=lambda node, msg: session.receive(self, node, msg), on_call=self.calls.receive,
                            beacon=not os.environ.get("MEETING_NOTES_NO_BEACON"), net=net, net_seeds=t.get("net", []))
         self.peer_task = asyncio.create_task(self._run_peers(self.peers, self.hub))
         self.keepers = [asyncio.create_task(self.hub.housekeeping()), asyncio.create_task(self._watch_net(self.peers))]
@@ -119,6 +121,7 @@ class App:
     async def close_team(self):
         if self.work:
             self.work.close()
+        self.calls.switch(False)
         if self.hub:
             tasks = [self.peer_task, *self.keepers]
             for t in tasks:
@@ -224,6 +227,15 @@ async def team(_, b):
         else:
             app.cfg["teams"].append(t)
         target = t["id"]
+    elif b.get("leave"):
+        nodes = app.hub.doc("workspace").get("nodes", type=Map)
+        if app.cfg["node"] in nodes:
+            del nodes[app.cfg["node"]]  # 남은 사람들의 앱이 나를 찾지 않게 알리고 끊는다
+            await asyncio.sleep(.5)
+        app.cfg["teams"].remove(app.team)
+        if not app.cfg["teams"]:
+            app.cfg["teams"].append(app._team("내 회의록"))
+        target = app.cfg["teams"][0]["id"]  # 받은 회의 파일은 지우지 않는다. 다시 초대받으면 그대로 이어진다
     elif "internet" in b:
         app.cfg["internet"], target = bool(b["internet"]), app.team["id"]
     elif b.get("rename"):
@@ -248,8 +260,7 @@ async def record(_, b):
         if app.listen and not app.listen.task.done():
             raise ValueError("이미 받아쓰는 중이에요")
         check_worker(b["engine"], b["worker"])
-        names = {"mic": str(b["name"]), **({"pc": "외부"} if b["pc"] else {})}
-        app.listen = session.Listen(app, b["page"], names, b["engine"], b["worker"])
+        app.listen = session.Listen(app, b["page"], {"mic": str(b["name"]), "pc": "외부"}, b["engine"], b["worker"], mic=b.get("mic", True), pc=bool(b["pc"]))
     elif app.listen:
         app.listen.stop()
     return {"ok": True}
@@ -263,6 +274,30 @@ def check_worker(engine, node):
             raise ValueError("이 PC에는 Whisper가 없어요")
     elif not app.peers.link_to(node):
         raise ValueError("그 PC와 연결되어 있지 않아요")
+
+
+@api
+async def switch(_, b):
+    if b["track"] not in ("mic", "pc"):
+        raise ValueError("없는 소리예요")
+    if app.listen and not app.listen.task.done():
+        await asyncio.to_thread(app.listen.switch, b["track"], bool(b["on"]))
+    return {"ok": True}
+
+
+@api
+async def call(_, b):
+    if b["do"] == "open":
+        return await app.calls.open(b["node"])
+    if b["do"] == "signal":
+        app.calls.signal(b["node"], b["data"])
+    elif b["do"] == "close":
+        app.calls.close(b["node"])
+    else:
+        app.calls.switch(b["do"] == "on")
+        if app.listen and not app.listen.task.done():
+            await asyncio.to_thread(app.listen.switch, "pc", app.listen.pc)
+    return {"ok": True}
 
 
 @api
@@ -378,7 +413,7 @@ def with_headers(inner):
 web = with_headers(Starlette(routes=[
     Route("/", index), WebSocketRoute("/ws/{room}", ws),
     Route("/api/state", state), Route("/api/team", team, methods=["POST"]),
-    Route("/api/record", record, methods=["POST"]), Route("/api/worker", worker, methods=["POST"]), Route("/api/model", model, methods=["POST"]), Route("/api/connect-ai", connect, methods=["POST"]),
+    Route("/api/record", record, methods=["POST"]), Route("/api/call", call, methods=["POST"]), Route("/api/switch", switch, methods=["POST"]), Route("/api/worker", worker, methods=["POST"]), Route("/api/model", model, methods=["POST"]), Route("/api/connect-ai", connect, methods=["POST"]),
     Route("/api/ai/meetings", ai_meetings), Route("/api/ai/meeting", ai_meeting),
     Route("/api/ai/summary", ai_summary, methods=["POST"]),
     Mount("/", StaticFiles(directory=HERE / "web/dist", check_dir=False)),

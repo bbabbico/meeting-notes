@@ -29,15 +29,22 @@ def unpack(msg):
 class Listen:
     """이 PC에서 듣고 있는 회의."""
 
-    def __init__(self, app, page, names, engine, worker):
+    def __init__(self, app, page, names, engine, worker, mic=True, pc=True):
         self.app, self.page, self.names, self.engine, self.worker = app, page, names, engine, worker
-        self.id, self.cap = secrets.token_hex(4), Capture(list(names))
+        self.id, self.cap = secrets.token_hex(4), Capture(list(names), ["mic"] * mic + ["pc"] * (pc or app.calls.on))
+        self.pc = pc  # 외부 사람 말을 적나. 통화 중에는 안 적더라도 되울림을 지우려고 PC 소리를 듣는다
         self.acked = dict.fromkeys(names, 0)
         self.sent, self.link, self.stop_sent, self.problem, self.over = {}, None, False, None, False
         self.task = asyncio.create_task(self._run())
 
     def stop(self):
         self.cap.stop()
+
+    def switch(self, track, on):
+        """받아쓰는 중에 마이크나 외부 소리를 끄고 켠다. 스레드에서 불린다(장치를 여닫느라 잠깐 걸린다)."""
+        if track == "pc":
+            self.pc = on
+        self.cap.switch(track, on or track == "pc" and self.app.calls.on)
 
     def move(self, engine, worker):
         if self.link:
@@ -80,10 +87,11 @@ class Listen:
             return "받아쓰는 PC와 끊겼어요. 소리는 모아 두고 있으니, 다시 연결되면 이어서 적어요. 급하면 다른 모델을 골라 주세요."
         for e in self.cap.errors.values():
             return e
-        if not self.cap.stopping.is_set() and self.cap.total("mic") > 8 * SR and self.cap.peak < .002:
+        if self.cap.on["mic"] and not self.cap.stopping.is_set() and self.cap.total("mic") - self.cap.mic_from > 8 * SR and self.cap.peak < .002:
             return "마이크 소리가 안 들려요. 음소거인지 확인해 주세요."
 
     async def _run(self):
+        quiet = None
         try:
             while not self.over:
                 self.cap.tick()
@@ -93,7 +101,11 @@ class Listen:
                     if link:
                         self.problem, self.stop_sent, self.sent = None, False, dict(self.acked)
                         self._send({"t": "start", "engine": self.engine, "page": self.page, "began": self.cap.began, "offsets": self.acked, "names": self.names})
+                        quiet = None
                 if link and not self.problem:
+                    if quiet != (not self.pc):
+                        quiet = not self.pc
+                        self._send({"t": "quiet", "on": quiet})
                     for t in self.sent:
                         while (n := min(self.cap.total(t) - self.sent[t], SR)) > 0 and self.sent[t] - self.acked[t] < AHEAD:
                             self._send({"t": "audio", "track": t}, self.cap.read(t, self.sent[t], n))
@@ -102,7 +114,7 @@ class Listen:
                         self.stop_sent = True
                         self._send({"t": "stop"})
                 self.app.show(rec={"page": self.page, "state": "finishing" if self.cap.stopping.is_set() else "recording",
-                                   "warning": self._warning(), "engine": self.engine, "worker": self.worker, "pc": "pc" in self.names})
+                                   "warning": self._warning(), "engine": self.engine, "worker": self.worker, "mic": self.cap.on["mic"], "pc": self.pc})
                 self._tidy()
                 await asyncio.sleep(.2)
         except Exception:
@@ -122,7 +134,7 @@ class Work:
             raise ValueError("bad session")
         self.app, self.node, self.id, self.page, self.began = app, node, head["s"], head["page"], float(head["began"])
         self.names = {t: str(head["names"].get(t, ""))[:20] for t in head["offsets"]}
-        loop = asyncio.get_running_loop()
+        self.shared, loop = False, asyncio.get_running_loop()
         self.tr = Transcriber(app.engines[head["engine"]], {t: int(v) for t, v in head["offsets"].items()},
                               lambda *e: loop.call_soon_threadsafe(self._event, *e))
         self.tr.start()
@@ -135,8 +147,9 @@ class Work:
         if kind == "text":
             track, start, first, last, level, text = a
             who = self.names[track]
-            if track == "mic" and "pc" not in self.names and self.app.listeners(self.page) < 2:
-                who = ""  # 혼자 마이크만 켰으면 여럿의 말일 수 있으니 이름을 붙이지 않는다
+            self.shared = self.shared or self.app.listeners(self.page) > 1
+            if track == "mic" and not self.tr.heard_pc and not self.shared:
+                who = ""  # 처음부터 혼자 마이크만 켰으면 여럿의 말일 수 있으니 이름을 붙이지 않는다
             ms = lambda i: int((self.began + i / SR) * 1000)
             self._write({"at": ms(first), "end": ms(last), "text": text, "who": who, "src": track, "lv": round(level, 4), "k": f"{self.id}:{track}:{start}"})
         elif kind == "ack":
@@ -178,6 +191,8 @@ def receive(app, node, msg):
         app.work = Work(app, node, m)
     elif mine and t == "audio" and m["track"] in app.work.tr.at:
         app.work.tr.feed(m["track"], body)
+    elif mine and t == "quiet":
+        app.work.tr.quiet = {"pc"} if m["on"] else set()
     elif mine and t == "stop":
         app.work.tr.finish()
     elif mine and t == "cancel":

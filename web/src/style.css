@@ -124,3 +124,15 @@ dialog .primary { justify-self: start; }
 .bn-block-content[data-content-type="heading"][data-level="1"], .bn-block-content[data-content-type="heading"]:not([data-level]) { --level: 28px; padding-top: 26px; }
 .bn-block-content[data-content-type="heading"][data-level="2"] { --level: 23px; padding-top: 22px; }
 .bn-block-group > .bn-block-outer:first-child > .bn-block > .bn-block-content[data-content-type="heading"] { padding-top: 3px; }
+.plainBtn, .danger { justify-self: start; height: 32px; padding: 0 12px; border: 1px solid var(--line); font-weight: 500; }
+.danger { background: var(--red); border-color: transparent; color: #fff; }
+.danger:hover:not(:disabled) { background: #b43432; }
+.control { flex-wrap: wrap; gap: 8px; }
+.toggle { width: 32px; height: 32px; justify-content: center; border: 1px solid var(--line); }
+.toggle.off { color: var(--red); background: var(--hover); }
+.callbar { display: flex; align-items: center; gap: 6px; padding-left: 10px; }
+.callbar b { font-weight: 500; white-space: nowrap; }
+.hang { height: 32px; padding: 0 10px; background: var(--red); color: #fff; font-weight: 500; }
+.hang:hover:not(:disabled) { background: #b43432; }
+.text.ring { background: light-dark(#dff3e4, #1f3b28); color: light-dark(#1f7a3d, #7ed09a); font-weight: 500; }
+@media (max-width: 1000px) { .callbar b { display: none; } }

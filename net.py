@@ -40,6 +40,14 @@ class Link:
     async def close(self):
         self.conn.close(0, b"")
 
+    def send_datagram(self, data: bytes):
+        """늦게 오느니 안 오는 게 나은 것(목소리)용. 순서도 도착도 보장하지 않는다."""
+        self.conn.send_datagram(data)
+
+    async def datagrams(self, on_data):
+        while True:
+            on_data(bytes(await self.conn.read_datagram()))
+
     @property
     def route(self):
         """direct = 두 PC가 직접, relay = 중계 서버를 거침"""

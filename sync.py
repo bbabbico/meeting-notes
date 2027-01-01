@@ -175,12 +175,12 @@ def read_invite(code: str) -> dict:
 class Peers:
     """같은 팀의 다른 앱을 찾아 연결하고 Hub끼리 이어 준다."""
 
-    def __init__(self, hub: Hub, key: str, node: str, port: int, seeds=(), on_change=lambda n: None, on_audio=lambda node, msg: None,
+    def __init__(self, hub: Hub, key: str, node: str, port: int, seeds=(), on_change=lambda n: None, on_audio=lambda node, msg: None, on_call=lambda node, msg: None,
                  host="0.0.0.0", beacon=True, net=None, net_seeds=()):
         self.hub, self.node, self.port, self.host = hub, node, port, host
         self.box, self.team = AESGCM(base64.urlsafe_b64decode(key)), team_id(key)
         self.seeds, self.on_change, self.beacon = {tuple(s) for s in seeds}, on_change, beacon
-        self.on_audio = on_audio
+        self.on_audio, self.on_call = on_audio, on_call
         self.net, self.net_seeds = net, set(net_seeds)  # 인터넷 연결(net.Internet)과 초대한 앱의 id
         self.links = {}    # node id -> (ws, dialer, conn)
         self.next_try = {}  # addr -> time
@@ -214,6 +214,23 @@ class Peers:
         conn = self.link_to(node)
         if conn:
             conn.put("audio", msg)
+
+    def send_call(self, node, msg):
+        conn = self.link_to(node)
+        if conn:
+            conn.put("call", msg)
+
+    def send_voice(self, node, data):
+        link = self.links.get(node)
+        if not link:
+            return
+        if hasattr(link[0], "send_datagram"):
+            try:
+                return link[0].send_datagram(b"V" + data)
+            except Exception:
+                pass  # 한 번에 보내기엔 큰 것(통화 시작 때의 인증서 등)은 아래 길로
+        if link[2].queue.qsize() < 100:  # 밀려 있으면 버린다. 늦은 목소리는 쓸모없다
+            link[2].put("call", b"V" + data)
 
     async def _accept(self, ws):
         await self._talk(ws, dialed=False)
@@ -280,7 +297,7 @@ class Peers:
         return data[1:1 + n].decode(), data[1 + n:]
 
     async def _talk(self, ws, dialed, addr=None):
-        conn = other = None
+        conn = other = voice = None
         try:
             await ws.send(self._seal("", json.dumps({"node": self.node}).encode()))
             room, msg = self._open(await asyncio.wait_for(ws.recv(), 10))
@@ -304,6 +321,8 @@ class Peers:
                 conn.seen, old[2].seen = old[2].seen, set()
                 await old[0].close()
             self.on_change(len(self.links))
+            if hasattr(ws, "datagrams"):
+                voice = asyncio.create_task(ws.datagrams(lambda d: self.on_call(other, d)))
             async for frame in ws:
                 if conn.writer.done():
                     break
@@ -311,6 +330,8 @@ class Peers:
                     room, msg = self._open(frame)
                     if room == "audio":
                         self.on_audio(other, msg)
+                    elif room == "call":
+                        self.on_call(other, msg)
                     else:
                         self.hub.receive(conn, room, msg)
                 except (ValueError, KeyError, TypeError) as e:
@@ -318,6 +339,8 @@ class Peers:
         except Exception as e:  # 키가 다르거나(InvalidTag) 연결이 끊김
             log.info("연결 종료: %r", e)
         finally:
+            if voice:
+                voice.cancel()
             if conn:
                 self.hub.remove(conn)
             if other and self.links.get(other, (None,))[0] is ws:
