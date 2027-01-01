@@ -174,11 +174,12 @@ def read_invite(code: str) -> dict:
 class Peers:
     """같은 팀의 다른 앱을 찾아 연결하고 Hub끼리 이어 준다."""
 
-    def __init__(self, hub: Hub, key: str, node: str, port: int, seeds=(), on_change=lambda n: None,
+    def __init__(self, hub: Hub, key: str, node: str, port: int, seeds=(), on_change=lambda n: None, on_audio=lambda node, msg: None,
                  host="0.0.0.0", beacon=True):
         self.hub, self.node, self.port, self.host = hub, node, port, host
         self.box, self.team = AESGCM(base64.urlsafe_b64decode(key)), team_id(key)
         self.seeds, self.on_change, self.beacon = {tuple(s) for s in seeds}, on_change, beacon
+        self.on_audio = on_audio
         self.links = {}    # node id -> (ws, dialer, conn)
         self.next_try = {}  # addr -> time
         self.who = {}       # addr -> node id (한 앱이 주소를 여러 개 가질 수 있다)
@@ -199,6 +200,15 @@ class Peers:
         finally:
             for t in list(self.tasks):
                 t.cancel()
+
+    def link_to(self, node):
+        link = self.links.get(node)
+        return link and link[2]
+
+    def send_audio(self, node, msg):
+        conn = self.link_to(node)
+        if conn:
+            conn.put("audio", msg)
 
     async def _accept(self, ws):
         await self._talk(ws, dialed=False)
@@ -265,8 +275,12 @@ class Peers:
                 if conn.writer.done():
                     break
                 try:
-                    self.hub.receive(conn, *self._open(frame))
-                except ValueError as e:
+                    room, msg = self._open(frame)
+                    if room == "audio":
+                        self.on_audio(other, msg)
+                    else:
+                        self.hub.receive(conn, room, msg)
+                except (ValueError, KeyError, TypeError) as e:
                     log.warning("무시한 메시지: %s", e)
         except Exception as e:  # 키가 다르거나(InvalidTag) 연결이 끊김
             log.info("연결 종료: %r", e)

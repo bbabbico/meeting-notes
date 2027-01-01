@@ -1,15 +1,16 @@
-"""마이크 -> 말이 끊기는 곳에서 자르기 -> Whisper -> on_text(시각, 문장). 소리는 이 PC 밖으로 안 나간다."""
-import logging, os, queue, sys, threading, time, types, wave
+"""받아쓰기. 받은 소리를 말이 끊기는 곳에서 잘라 Whisper에 넣는다. 소리는 이 PC나 팀원의 것일 수 있다."""
+import logging, os, queue, sys, threading, types
 from pathlib import Path
 
 import numpy as np
 
-# faster-whisper는 음성 "파일"을 열 때만 PyAV를 쓰는데 우리는 마이크 데이터를 바로 넘긴다.
+from capture import SR
+
+# faster-whisper는 음성 "파일"을 열 때만 PyAV를 쓰는데 우리는 소리 데이터를 바로 넘긴다.
 # PyAV에는 GPL 코덱(x264/x265)이 들어 있어 설치 파일에서 빼고 빈 모듈로 대신한다.
 sys.modules.setdefault("av", types.ModuleType("av"))
 
 log = logging.getLogger("recorder")
-SR = 16000
 # Whisper는 몇 초짜리든 30초 분량의 계산을 한다. 그래서 너무 잘게 자르면 느린 PC가 못 따라간다.
 # 느린 PC에서 밀리면 MIN_SEC을 올리거나 WHISPER_MODEL=small 로.
 MIN_SEC, MAX_SEC = 7, 16
@@ -37,15 +38,45 @@ def find_cut(speech: list[dict], n: int, final: bool) -> tuple[int, bool]:
     return 0, True
 
 
-class Recorder:
-    def __init__(self, models_dir, on_text, on_state):
-        self.models_dir, self.on_text, self.on_state = models_dir, on_text, on_state
-        self.model, self.thread, self.stopping = None, None, threading.Event()
-        self.lock = threading.Lock()
+FRAME, STEP, SPAN, LAG = SR // 20, 10, 50, 10  # 50ms 단위: 0.5초마다, 2.5초를 보고, 0.5초까지 밀어 본다
 
-    @property
-    def path(self) -> Path:
-        return self.models_dir / MODEL
+
+def loudness(x):
+    x = x[:len(x) // FRAME * FRAME].reshape(-1, FRAME)
+    return np.sqrt((x ** 2).mean(axis=1))
+
+
+def remove_echo(mic, pc):
+    """스피커 소리가 마이크로 되돌아온 구간을 지운다. pc는 mic보다 LAG 프레임 앞에서 시작한다.
+
+    ponytail: 음량이 오르내리는 모양만 비교한다. 둘이 동시에 말한 구간은 남긴다. 중복이 많이 보이면 진짜 AEC로.
+    """
+    m, p, out = loudness(mic), loudness(pc), mic.copy()
+    for i in range(0, max(1, len(m)), STEP):
+        a = max(0, min(i + STEP // 2 - SPAN // 2, len(m) - SPAN))
+        x = m[a:a + SPAN]
+        if len(x) < 10 or x.std() == 0:
+            continue
+        best = 0
+        for lag in range(LAG + 1):
+            y = p[a + LAG - lag:][:len(x)]
+            if len(y) == len(x) and y.max() > .003:
+                best = max(best, np.corrcoef(x, y)[0, 1])
+        if best > .75:
+            out[i * FRAME:(i + STEP) * FRAME] = 0
+    return out
+
+
+class Model:
+    def __init__(self, models_dir: Path):
+        self.path, self.whisper, self.lock = models_dir / MODEL, None, threading.Lock()
+
+    def load(self):
+        with self.lock:
+            if self.whisper is None:
+                from faster_whisper import WhisperModel
+                self.whisper = WhisperModel(str(self.path), device="cpu", compute_type="int8", cpu_threads=max(1, (os.cpu_count() or 4) // 2))
+        return self.whisper
 
     def download(self, on_percent):
         """모델을 옆 폴더에 다 받은 뒤 이름을 바꾼다. 중간에 끊겨도 반쪽짜리를 쓰지 않게."""
@@ -70,99 +101,91 @@ class Recorder:
             done.set()
         os.replace(part, self.path)
 
-    def load(self):
-        with self.lock:
-            if self.model is None:
-                from faster_whisper import WhisperModel
-                self.model = WhisperModel(str(self.path), device="cpu", compute_type="int8",
-                                          cpu_threads=max(1, (os.cpu_count() or 4) // 2))
-        return self.model
 
-    @property
-    def active(self):
-        return bool(self.thread and self.thread.is_alive())
+class Transcriber(threading.Thread):
+    """회의 하나를 받아쓴다. emit("text", track, start, text) / ("ack", track, upto) / ("done",) / ("error", 이유)"""
 
-    def start(self, page):
-        if self.active:
-            raise RuntimeError("이미 받아쓰는 중이에요")
-        self.stopping.clear()
-        self.thread = threading.Thread(target=self._run, args=(page,), daemon=True)
-        self.thread.start()
+    def __init__(self, model: Model, offsets: dict[str, int], emit):
+        super().__init__(daemon=True)
+        self.model, self.emit, self.q, self.cancelled = model, emit, queue.Queue(), False
+        self.at = dict(offsets)
+        self.buf = {t: np.zeros(0, np.float32) for t in offsets}
+        self.pc, self.pc_at = np.zeros(0, np.float32), self.at.get("pc", 0)  # 되울림 비교용 최근 PC 소리
+        self.final = False
 
-    def stop(self):
-        self.stopping.set()
+    def feed(self, track, pcm: bytes):
+        self.q.put((track, np.frombuffer(pcm, "<i2").astype(np.float32) / 32768))
 
-    def _source(self, q):
-        fake = os.environ.get("MEETING_NOTES_FAKE_MIC")  # 테스트용: wav 파일을 마이크처럼 실시간으로 흘린다
-        if not fake:
-            import sounddevice as sd
-            stream = sd.InputStream(samplerate=SR, channels=1, dtype="float32", blocksize=SR // 10,
-                                    callback=lambda data, *_: q.put(data[:, 0].copy()))
-            stream.start()
-            return stream.close
+    def finish(self):
+        self.q.put(None)
 
-        def feed():
-            with wave.open(fake) as w:
-                t = time.time()
-                while (b := w.readframes(SR // 10)) and not self.stopping.is_set():
-                    q.put(np.frombuffer(b, np.int16).astype(np.float32) / 32768)
-                    t += .1
-                    time.sleep(max(0, t - time.time()))
-        threading.Thread(target=feed, daemon=True).start()
-        return lambda: None
-
-    def _run(self, page):
-        close = None
+    def run(self):
         try:
-            self.on_state(page, "recording", None)
-            q, began = queue.Queue(), time.time()
-            close = self._source(q)  # 모델을 읽는 동안의 말도 놓치지 않게 마이크부터 연다
-            model = self.load()
-            self._loop(page, q, began, model, lambda: close())
-            self.on_state(page, None, None)
+            self._loop(self.model.load())
         except Exception as e:
             log.exception("받아쓰기 중단")
-            self.on_state(page, None, "마이크를 열 수 없어요. 연결과 Windows 마이크 권한을 확인해 주세요."
-                          if close is None else f"받아쓰기가 멈췄어요: {e}")
-        finally:
-            if close:
-                close()
+            self.emit("error", f"받아쓰기가 멈췄어요: {e}")
 
-    def _loop(self, page, q, began, model, close):
-        from faster_whisper.vad import VadOptions, get_speech_timestamps
-        vad = VadOptions(min_silence_duration_ms=200, speech_pad_ms=60)
-        buf, offset, total, heard, warned, final = np.zeros(0, np.float32), 0, 0, 0.0, False, False
+    def _take(self, block):
+        new, block = {}, block and not self.final
         while True:
-            if self.stopping.is_set() and not final:
-                final = True
-                close()
-                self.on_state(page, "finishing", None)
-            time.sleep(0 if final else .4)
-            new = []
-            while not q.empty():
-                new.append(q.get())
-            if new:
-                new = np.concatenate(new)
-                total += len(new)
-                heard = max(heard, float(np.abs(new).max()))
-                buf = np.concatenate([buf, new])
-            silent = not final and total == 0 and time.time() - began > 5 or total > 8 * SR and heard < .002
-            if silent != warned and not final:
-                warned = silent
-                self.on_state(page, "recording", "마이크 소리가 안 들려요. 음소거인지 확인해 주세요." if silent else None)
-            if len(buf) < SR and not final:
+            try:
+                item = self.q.get(timeout=.5) if block else self.q.get_nowait()
+            except queue.Empty:
+                break
+            block = False
+            if item is None:
+                self.final = True
+            else:
+                new.setdefault(item[0], []).append(item[1])
+        for t, parts in new.items():
+            self.buf[t] = np.concatenate([self.buf[t], *parts])
+            if t == "pc":
+                self.pc = np.concatenate([self.pc, *parts])
+                extra = max(0, len(self.pc) - 120 * SR)
+                self.pc, self.pc_at = self.pc[extra:], self.pc_at + extra
+        return bool(new)
+
+    def _ready(self, t, vad):
+        from faster_whisper.vad import get_speech_timestamps
+        buf = self.buf[t]
+        if not len(buf) or len(buf) < SR and not self.final:
+            return None
+        window = buf[:(MAX_SEC + 3) * SR]  # 밀려 있어도 한 번에 한 조각만 본다
+        speech = get_speech_timestamps(window, vad)
+        cut, spoken = find_cut(speech, len(window), self.final and len(window) == len(buf))
+        if not cut or t == "mic" and "pc" in self.at and not self.final and self.pc_at + len(self.pc) < self.at[t] + cut:
+            return None  # 아직이거나, 비교할 PC 소리가 덜 왔다
+        return self.at[t], t, cut, [s for s in speech if s["start"] < cut] if spoken else []
+
+    def _loop(self, whisper):
+        from faster_whisper.vad import VadOptions
+        vad, busy = VadOptions(min_silence_duration_ms=200, speech_pad_ms=60), False
+        while not self.cancelled:
+            fresh = self._take(block=not busy)
+            if not (fresh or busy or self.final):
                 continue
-            if not len(buf):
-                return
-            window = buf[:(MAX_SEC + 3) * SR]  # 밀려 있어도 한 번에 한 조각만 본다
-            last = final and len(window) == len(buf)
-            cut, speech = find_cut(get_speech_timestamps(window, vad), len(window), last)
-            if speech and cut:
-                segs, _ = model.transcribe(buf[:cut], language="ko", beam_size=1, condition_on_previous_text=False)
+            ready = [r for t in self.buf if (r := self._ready(t, vad))]
+            busy = bool(ready)
+            if not ready:
+                if self.final:
+                    return self.emit("done")
+                continue
+            start, t, cut, speech = min(ready)
+            audio = self.buf[t][:cut]
+            if speech and t == "mic" and "pc" in self.at:
+                a = start - LAG * FRAME - self.pc_at
+                ref = np.concatenate([np.zeros(max(0, -a), np.float32), self.pc[max(0, a):max(0, a + cut + LAG * FRAME)]])
+                audio = remove_echo(audio, ref)
+                left = sum(int((audio[s["start"]:min(s["end"], cut)] != 0).sum()) for s in speech)
+                speech = speech if left > .4 * SR else []
+            if speech:
+                segs, _ = whisper.transcribe(audio, language="ko", beam_size=1, condition_on_previous_text=False)
                 text = " ".join(s.text.strip() for s in segs if not (s.no_speech_prob > .6 and s.avg_logprob < -.8)).strip()
-                if text:
-                    self.on_text(page, began + offset / SR, text)
-            buf, offset = buf[cut:], offset + cut
+                if text and not self.cancelled:
+                    self.emit("text", t, start, text)
+            self.buf[t], self.at[t] = self.buf[t][cut:], start + cut
+            self.emit("ack", t, start + cut)
 
 
 if __name__ == "__main__":
@@ -175,4 +198,12 @@ if __name__ == "__main__":
     assert find_cut([s(0, 17)], 17 * SR, False) == (16 * SR, True)       # 쉼 없이 말하면 강제로 자른다
     assert find_cut([s(0, 2), s(3, 17)], 17 * SR, False) == (int(2.2 * SR), True)
     assert find_cut([s(0, 3)], 4 * SR, True) == (4 * SR, True)
+
+    # 말소리처럼 음량이 들쭉날쭉한 소리 둘: 되울림은 지우고 내 말은 남긴다
+    rng = np.random.default_rng(1)
+    voice = lambda: (np.repeat(rng.gamma(1, .05, 12 * 8), SR // 8) * rng.standard_normal(12 * SR)).astype(np.float32)
+    theirs, mine, pad = voice(), voice(), np.zeros(LAG * FRAME, np.float32)
+    echo = np.concatenate([np.zeros(int(.2 * SR), np.float32), theirs])[:12 * SR] * .3 + rng.standard_normal(12 * SR).astype(np.float32) * .002
+    kept = lambda mic: float((remove_echo(mic, np.concatenate([pad, theirs])) != 0).mean())
+    assert kept(echo) < .05 and kept(mine) > .95 and kept(mine + echo) > .7, (kept(echo), kept(mine), kept(mine + echo))
     print("recorder OK")

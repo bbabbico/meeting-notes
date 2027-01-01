@@ -45,12 +45,17 @@ export function setActivity(next) {
   if (JSON.stringify(now) !== JSON.stringify(next)) workspace.awareness.setLocalStateField("now", next);
 }
 
+/** 이 PC가 모델을 돌릴 수 있는지 팀에 알린다 */
+export function setPC(next) {
+  if (JSON.stringify(workspace.awareness.getLocalState()?.pc) !== JSON.stringify(next)) workspace.awareness.setLocalStateField("pc", next);
+}
+
 export function usePeople() {
   const [, redraw] = useReducer((n) => n + 1, 0);
   useEffect(() => { workspace.awareness.on("change", redraw); return () => workspace.awareness.off("change", redraw); }, []);
   const seen = new Map();
   for (const s of workspace.awareness.getStates().values())
-    if (s.user?.name && s.now) seen.set(s.user.id, { ...s.user, ...s.now, me: s.user.id === me.id });
+    if (s.user?.name && s.now) seen.set(s.user.id, { ...s.user, ...s.now, pc: s.pc, me: s.user.id === me.id });
   return [...seen.values()].sort((a, b) => b.me - a.me || a.name.localeCompare(b.name));
 }
 

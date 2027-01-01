@@ -64,10 +64,27 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .panel { width: 336px; flex: none; border-left: 1px solid var(--line); display: flex; flex-direction: column; }
 .control { display: flex; align-items: center; gap: 12px; padding: 12px 16px; }
 .control span { display: flex; align-items: center; gap: 7px; color: var(--soft); min-width: 0; }
-.setup { padding: 12px 16px; display: grid; gap: 8px; justify-items: start; }
-.setup label, .setup progress { width: 100%; }
-.setup progress { display: block; height: 6px; margin-top: 8px; accent-color: var(--blue); }
-.setup .warn { padding: 0; }
+.setup { padding: 12px 16px; display: grid; gap: 10px; border-bottom: 1px solid var(--line); margin-bottom: 10px; }
+.setup .control { padding: 0; }
+.panel .setup .warn { padding: 0; }
+.setup > .primary { justify-content: center; }
+.modes { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; padding: 2px; border-radius: 8px; background: var(--hover); }
+.modes button { height: 28px; justify-content: center; color: var(--soft); font-weight: 500; }
+.modes [aria-checked="true"] { background: var(--pop); color: var(--ink); box-shadow: 0 0 0 1px var(--line); }
+.workers { border: 0; padding: 0; margin: 0; display: grid; gap: 2px; min-width: 0; }
+.workers legend { padding: 0 0 4px; font-size: 12px; font-weight: 500; color: var(--soft); }
+.workers label { display: flex; align-items: center; gap: 8px; padding: 5px 6px; margin: 0 -6px; border-radius: 6px; cursor: pointer; }
+.workers label:hover:not(.off) { background: var(--hover); }
+.workers label.off { cursor: default; }
+.workers label.off .avatar { opacity: .45; }
+.workers input { margin: 0; accent-color: var(--blue); }
+.workers b { flex: 1; min-width: 0; font-weight: 500; }
+.workers small { font-size: 12px; color: var(--soft); flex: none; }
+.workers progress { display: block; width: 100%; height: 6px; margin: 4px 0 6px; accent-color: var(--blue); }
+.workers .get { border: 1px solid var(--line); height: 28px; padding: 0 10px; margin: 2px 0 6px 20px; }
+.link { text-decoration: underline; text-underline-offset: 3px; padding: 0 2px; }
+.lines time b { color: var(--ink); font-weight: 600; margin-right: 6px; }
+.lines time b.them { color: var(--blue); }
 .primary, .stop { height: 32px; padding: 0 12px; font-weight: 500; }
 .primary { background: var(--blue); color: #fff; }
 .primary:hover:not(:disabled) { background: #1a73cb; }

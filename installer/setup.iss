@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "0.1.0"
+  #define AppVersion "0.2.0"
 #endif
 [Setup]
 AppId={{7B0E5C0B-6B1F-4C57-9D52-3B7A0A3C5E21}
@@ -8,7 +8,7 @@ AppVersion={#AppVersion}
 AppPublisher=bbabbico
 DefaultDirName={autopf}\MeetingNotes
 DisableProgramGroupPage=yes
-DisableDirPage=auto
+DisableDirPage=yes
 PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
@@ -25,7 +25,9 @@ WizardStyle=modern
 Name: "ko"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [Tasks]
-Name: "desktop"; Description: "바탕 화면에 바로 가기 만들기"
+Name: "modelget"; GroupDescription: "음성 인식 모델"; Description: "받기 (1.5GB). 이 PC에서 받아쓰기를 돌릴 수 있어요. 앱을 처음 열 때 내려받아요."; Flags: exclusive; Check: ModelMissing
+Name: "modelskip"; GroupDescription: "음성 인식 모델"; Description: "받지 않기. 받아쓰기는 모델이 있는 팀원의 PC에 맡겨요. 나중에 앱에서 받을 수 있어요."; Flags: exclusive unchecked; Check: ModelMissing
+Name: "desktop"; GroupDescription: "바로 가기"; Description: "바탕 화면에 바로 가기 만들기"
 
 [InstallDelete]
 Type: filesandordirs; Name: "{app}\_internal"
@@ -45,3 +47,24 @@ Filename: "{app}\meeting-notes.exe"; Description: "회의록 열기"; Flags: now
 
 [UninstallRun]
 Filename: "{app}\meeting-notes.exe"; Parameters: "--disconnect-ai"; RunOnceId: "ai"
+
+[Code]
+function Home: String;
+begin
+  Result := GetEnv('USERPROFILE') + '\.meeting-notes';
+end;
+
+function ModelMissing: Boolean;
+begin
+  Result := not FileExists(Home + '\models\turbo\model.bin');
+end;
+
+procedure CurStepChanged(CurStep: TSetupStep);
+begin
+  if CurStep = ssPostInstall then
+    if WizardIsTaskSelected('modelget') then begin
+      ForceDirectories(Home);
+      SaveStringToFile(Home + '\want-model', '', False);
+    end else
+      DeleteFile(Home + '\want-model');
+end;

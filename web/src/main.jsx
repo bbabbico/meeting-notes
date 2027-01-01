@@ -8,7 +8,7 @@ import {
   RiAddLine, RiArrowGoBackLine, RiCloseLine, RiDeleteBinLine, RiFileTextLine, RiMicLine, RiSparkling2Line,
   RiStopFill, RiTeamLine, RiExpandUpDownLine, RiSideBarLine,
 } from "react-icons/ri";
-import { api, local, makeEditor, me, openRoom, pages, rename, setActivity, status, useInbox, usePeople, useY, workspace } from "./data.js";
+import { api, local, makeEditor, me, openRoom, pages, rename, setActivity, setPC, status, useInbox, usePeople, useY, workspace } from "./data.js";
 
 const titleOf = (p) => p?.title || "제목 없음";
 const dark = matchMedia("(prefers-color-scheme: dark)");
@@ -16,6 +16,7 @@ const dark = matchMedia("(prefers-color-scheme: dark)");
 function doing(p, all, page) {
   const where = p.page && p.page !== page && all[p.page] ? `${titleOf(all[p.page])}에서 ` : "";
   if (p.act === "typing") return where + (p.where ? `‘${p.where}’ 쓰는 중` : "글 쓰는 중");
+  if (p.pc?.work && p.pc.work !== p.rec) return `${titleOf(all[p.pc.work])} 받아쓰기 돌리는 중`;
   if (p.rec) return (all[p.rec] && p.rec !== page ? `${titleOf(all[p.rec])} ` : "") + "받아쓰는 중";
   if (p.act === "idle") return "자리 비움";
   return p.page ? (where ? where.replace("에서 ", " ") : "이 문서 ") + "보는 중" : "둘러보는 중";
@@ -48,6 +49,8 @@ function App() {
   // 내가 뭘 하는지 다른 사람에게 알리기
   const [act, setAct] = useState({ act: "viewing" });
   useEffect(() => { setActivity({ ...act, page: current, rec: rec?.page ?? null, ai: s.ai ?? null }); }, [act, current, rec?.page, JSON.stringify(s.ai)]);
+  useEffect(() => { if (s.node) setPC({ node: s.node, model: s.model?.state, percent: s.model?.percent ?? null, work: s.work?.page ?? null }); },
+    [s.node, s.model?.state, s.model?.percent, s.work?.page]);
   useEffect(() => {
     let t;
     const awake = () => { clearTimeout(t); t = setTimeout(() => setAct({ act: "idle" }), 90000); setAct((a) => (a.act === "idle" ? { act: "viewing" } : a)); };
@@ -128,7 +131,7 @@ function App() {
         </header>
         {current ? (
           <Page key={current} id={current} p={all[current]} update={update} open={open} onType={onType} panel={panel} people={people}
-            rec={s.rec} model={s.model} run={run} onAI={() => setDialog("ai")} />
+            rec={s.rec} local={s} run={run} onAI={() => setDialog("ai")} />
         ) : (
           <div className="empty"><h1>{list.length ? "회의를 골라 주세요" : "첫 회의를 만들어 보세요"}</h1>
             <p>받아적은 말과 함께 쓰는 문서가 한곳에 모여요.</p><button className="primary" onClick={create}><RiAddLine />새 회의</button></div>
@@ -153,7 +156,7 @@ function Page(props) {
   return ready ? <Opened {...props} {...ready} /> : <div className="body" />;
 }
 
-function Opened({ id, p, update, open, onType, panel, people, rec, model, run, onAI, room, editor }) {
+function Opened({ id, p, update, open, onType, panel, people, rec, local, run, onAI, room, editor }) {
   const title = useRef(null);
   const [theme, setTheme] = useState(dark.matches ? "dark" : "light");
   useEffect(() => { open.current = { room, editor }; if (!p.title) title.current.focus(); }, []);
@@ -183,39 +186,95 @@ function Opened({ id, p, update, open, onType, panel, people, rec, model, run, o
           </div>
         </div>
       </div>
-      {panel && <Transcript id={id} room={room} rec={rec} model={model} people={people} run={run} onAI={onAI} />}
+      {panel && <Transcript id={id} room={room} rec={rec} local={local} people={people} run={run} onAI={onAI} />}
     </div>
   );
 }
 
-function Transcript({ id, room, rec, model, people, run, onAI }) {
-  const lines = useY(room.doc.getArray("transcript"));
+const MODES = { call: ["화상회의", "내 마이크와, 이 PC에서 나는 상대방 소리를 함께 들어요."], room: ["같은 방", "이 PC의 마이크로 모두의 말을 들어요."] };
+
+/** 이 사람 PC로 모델을 돌릴 수 있나. 안 되면 이유 */
+function blocked(p, id) {
+  if (!p.pc) return "앱 업데이트 필요";
+  if (p.pc.model === "downloading") return `모델 받는 중 ${p.pc.percent ?? 0}%`;
+  if (p.pc.model !== "ready") return "모델 없음";
+  if (p.pc.work && p.pc.work !== id) return "다른 회의 받아쓰는 중";
+}
+
+function Workers({ id, people, local, value, onPick, run }) {
+  const model = local.model;
+  return (
+    <fieldset className="workers">
+      <legend>모델을 돌릴 PC</legend>
+      {people.map((p) => {
+        const why = blocked(p, id);
+        return (
+          <div key={p.id}>
+            <label className={why ? "off" : ""}>
+              <input type="radio" name="worker" disabled={!!why} checked={!why && p.pc.node === value} onChange={() => onPick(p.pc.node)} />
+              <Avatar p={p} /><b>{p.name}{p.me && " (나)"}</b><small>{why ?? "모델 있음"}</small>
+            </label>
+            {p.me && model?.state === "missing" && <button className="get" onClick={() => run(api("model", {}))}>모델 받기 (1.5GB)</button>}
+            {p.me && model?.state === "downloading" && <progress aria-label="모델 받는 중" max="100" value={model.percent} />}
+            {p.me && model?.error && <p className="warn" role="alert">{model.error}</p>}
+          </div>
+        );
+      })}
+    </fieldset>
+  );
+}
+
+function Transcript({ id, room, rec, local, people, run, onAI }) {
+  const raw = useY(room.doc.getArray("transcript"));
+  const lines = [...new Map(raw.map((l, i) => [l.k ?? i, l])).values()];
   const box = useRef(null), stick = useRef(true);
+  const [mode, setMode] = useState(localStorage.getItem("mode") || "call");
+  const [picked, setPicked] = useState(localStorage.getItem("worker")), [changing, setChanging] = useState(false);
   const mine = rec?.page === id ? rec : null;
   const other = people.find((p) => !p.me && p.rec === id);
-  const elsewhere = rec?.state && rec.page !== id;
+  const able = people.filter((p) => !blocked(p, id));
+  const worker = (able.find((p) => p.pc.node === (mine?.worker ?? picked)) ?? able[0])?.pc.node; // 내가 맨 앞이라 기본은 내 PC
+  const runner = people.find((p) => p.pc?.node === mine?.worker);
   useEffect(() => { if (stick.current) box.current.scrollTop = box.current.scrollHeight; }, [lines.length]);
   const time = (t) => new Date(t).toLocaleTimeString("ko", { hour: "2-digit", minute: "2-digit", hour12: false });
+  const pick = (node) => {
+    setPicked(node); localStorage.setItem("worker", node);
+    if (mine) run(api("worker", { worker: node }).then(() => setChanging(false)));
+  };
+  const choices = <Workers {...{ id, people, local, run }} value={worker} onPick={pick} />;
   return (
     <aside className="panel" aria-label="받아쓰기">
-      {model?.state !== "ready" && (
+      {mine ? (
         <div className="setup">
-          {model?.state === "downloading" ? <><label>음성 인식 파일 받는 중 {model.percent}%<progress max="100" value={model.percent} /></label></>
-            : <><button className="primary" disabled={!model} onClick={() => run(api("model", {}))}>음성 인식 준비하기</button>
-              <p className="hint">처음 한 번만 1.5GB를 내려받아요. 그다음부터는 인터넷 없이도 받아써요.</p></>}
-          {model?.error && <p className="warn" role="alert">{model.error}</p>}
+          <div className="control">
+            {mine.state === "recording" ? <button className="stop" onClick={() => run(api("record", { on: false }))}><RiStopFill />멈추기</button> : null}
+            <span role="status">{mine.state === "recording" ? <><i className="dot" />듣고 있어요</> : "마지막 말을 적는 중"}</span>
+          </div>
+          {mine.warning && <p className="warn" role="alert">{mine.warning}</p>}
+          <p className="hint">{runner ? (runner.me ? "내 PC" : `${runner.name} 님 PC`) : "연결 끊긴 PC"}에서 모델을 돌려요. <button className="link" onClick={() => setChanging(!changing)}>{changing ? "닫기" : "바꾸기"}</button></p>
+          {changing && choices}
+        </div>
+      ) : other ? (
+        <p className="setup hint" role="status">{other.name} 님이 받아쓰는 중이에요.</p>
+      ) : rec ? (
+        <p className="setup hint" role="status">이 PC는 다른 회의를 받아쓰는 중이에요.</p>
+      ) : (
+        <div className="setup">
+          <div className="modes" role="radiogroup" aria-label="회의 형태">
+            {Object.entries(MODES).map(([k, [label]]) => (
+              <button key={k} role="radio" aria-checked={mode === k} onClick={() => { setMode(k); localStorage.setItem("mode", k); }}>{label}</button>
+            ))}
+          </div>
+          <p className="hint">{MODES[mode][1]}</p>
+          {choices}
+          <button className="primary" disabled={!worker} onClick={() => run(api("record", { page: id, on: true, mode, name: me.name, worker }))}><RiMicLine />받아쓰기 시작</button>
+          {!worker && <p className="hint">모델이 있는 PC가 한 대는 있어야 시작할 수 있어요.</p>}
         </div>
       )}
-      {model?.state === "ready" && <div className="control">
-        {mine?.state === "recording" ? <button className="stop" onClick={() => run(api("record", { page: id, on: false }))}><RiStopFill />멈추기</button>
-          : <button className="primary" disabled={!!other || !!rec?.state} onClick={() => run(api("record", { page: id, on: true }))}><RiMicLine />받아쓰기 시작</button>}
-        <span role="status">{mine?.state === "recording" ? <><i className="dot" />듣고 있어요</> : mine?.state === "finishing" ? "마지막 말을 적는 중"
-          : other ? `${other.name} 님이 받아쓰는 중` : elsewhere ? "다른 회의를 받아쓰는 중" : ""}</span>
-      </div>}
-      {mine?.warning && <p className="warn" role="alert">{mine.warning}</p>}
       <div className="lines" ref={box} onScroll={(e) => { const b = e.currentTarget; stick.current = b.scrollHeight - b.scrollTop - b.clientHeight < 40; }}>
-        {lines.length ? lines.map((l, i) => <p key={i}><time>{time(l.at)}</time>{l.text}</p>)
-          : <p className="hint">{mine?.state ? "첫 문장은 말을 시작하고 15초쯤 뒤에 떠요." : "시작하면 이 PC의 마이크로 들은 말이 여기에 적혀요. 소리는 PC 밖으로 나가지 않아요."}</p>}
+        {lines.length ? lines.map((l, i) => <p key={l.k ?? i}><time>{l.who && <b className={l.who === "상대방" ? "them" : ""}>{l.who}</b>}{time(l.at)}</time>{l.text}</p>)
+          : <p className="hint">{mine ? "첫 문장은 말을 시작하고 15초쯤 뒤에 떠요."
+            : `들은 말이 여기에 적혀요. 소리는 모델을 돌리는 PC로만 가고 저장되지 않아요.${mode === "call" ? " 상대방에게 받아쓴다고 미리 알려 주세요." : ""}`}</p>}
       </div>
       {lines.length > 0 && <p className="tip">클로드나 ChatGPT에 <b>“회의록 정리해줘”</b>라고 하면 왼쪽 문서에 정리돼요. <button onClick={onAI}>AI 연결하기</button></p>}
     </aside>

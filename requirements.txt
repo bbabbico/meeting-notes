@@ -3,5 +3,6 @@ faster-whisper==1.2.1
 mcp==2.4.1
 pycrdt==0.14.13
 pywebview==6.2.1
+soundcard==0.4.6
 sounddevice==0.5.6
 websockets==17.4

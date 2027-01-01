@@ -1,0 +1,162 @@
+"""듣는 PC와 받아쓰는 PC를 잇는다. 둘이 같은 PC여도 같은 길을 지난다.
+
+듣는 쪽(Listen) -> start/audio/stop/cancel -> 받아쓰는 쪽(Work) -> ack/done/no
+글은 메시지로 안 보내고 받아쓰는 쪽이 문서에 바로 적는다(동기화는 sync.py가 한다).
+끊기면 마지막 확인(ack) 위치부터 다시 보내므로 말이 빠지지 않는다.
+"""
+import asyncio, json, logging, secrets
+
+from pycrdt import Array
+
+from capture import SR, Capture
+from recorder import Transcriber
+from sync import ROOM
+
+log = logging.getLogger("session")
+AHEAD = 60 * SR  # 확인 안 된 소리는 1분까지만 보내 둔다. 느린 망에서 문서 편집이 밀리지 않게
+
+
+def pack(head, body=b""):
+    return json.dumps(head).encode() + b"\n" + body
+
+
+def unpack(msg):
+    head, _, body = msg.partition(b"\n")
+    return json.loads(head), body
+
+
+class Listen:
+    """이 PC에서 듣고 있는 회의."""
+
+    def __init__(self, app, page, names, worker):
+        self.app, self.page, self.names, self.worker = app, page, names, worker
+        self.id, self.cap = secrets.token_hex(4), Capture(list(names))
+        self.acked = dict.fromkeys(names, 0)
+        self.sent, self.link, self.stop_sent, self.problem, self.over = {}, None, False, None, False
+        self.task = asyncio.create_task(self._run())
+
+    def stop(self):
+        self.cap.stop()
+
+    def move(self, worker):
+        if self.link:
+            self._send({"t": "cancel"})
+        self.worker, self.link, self.problem = worker, None, None
+
+    def _send(self, head, body=b""):
+        self.app.send_audio(self.worker, pack({**head, "s": self.id}, body))
+
+    def on_message(self, node, m):
+        if node != self.worker or m["s"] != self.id:
+            return
+        if m["t"] == "ack" and m["track"] in self.acked:
+            self.acked[m["track"]] = max(self.acked[m["track"]], int(m["upto"]))
+            self.cap.trim(m["track"], self.acked[m["track"]])
+        elif m["t"] == "done" and self.stop_sent:
+            self.over = True
+        elif m["t"] == "no":
+            self.problem = str(m["why"])[:200]
+
+    def _warning(self):
+        if self.problem:
+            return self.problem + " 다른 PC를 골라 주세요. 지금까지의 소리는 모아 두고 있어요."
+        if not self.link:
+            return "받아쓰는 PC와 끊겼어요. 소리는 모아 두고 있으니, 다시 연결되면 이어서 적어요. 급하면 다른 PC를 골라 주세요."
+        for e in self.cap.errors.values():
+            return e
+        if not self.cap.stopping.is_set() and self.cap.total("mic") > 8 * SR and self.cap.peak < .002:
+            return "마이크 소리가 안 들려요. 음소거인지 확인해 주세요."
+
+    async def _run(self):
+        try:
+            while not self.over:
+                self.cap.tick()
+                link = self.app.link_to(self.worker)
+                if link is not self.link:
+                    self.link = link
+                    if link:
+                        self.problem, self.stop_sent, self.sent = None, False, dict(self.acked)
+                        self._send({"t": "start", "page": self.page, "began": self.cap.began, "offsets": self.acked, "names": self.names})
+                if link and not self.problem:
+                    for t in self.sent:
+                        while (n := min(self.cap.total(t) - self.sent[t], SR)) > 0 and self.sent[t] - self.acked[t] < AHEAD:
+                            self._send({"t": "audio", "track": t}, self.cap.read(t, self.sent[t], n))
+                            self.sent[t] += n
+                    if self.cap.stopping.is_set() and not self.stop_sent and all(self.sent[t] >= self.cap.total(t) for t in self.sent):
+                        self.stop_sent = True
+                        self._send({"t": "stop"})
+                self.app.show(rec={"page": self.page, "state": "finishing" if self.cap.stopping.is_set() else "recording",
+                                   "warning": self._warning(), "worker": self.worker})
+                await asyncio.sleep(.2)
+        except Exception:
+            log.exception("받아쓰기 연결 오류")
+            raise
+        finally:
+            self.cap.stop()
+            self.app.show(rec=None)
+
+
+class Work:
+    """이 PC의 모델로 받아쓰고 있는 회의(남의 소리일 수 있다)."""
+
+    def __init__(self, app, node, head):
+        if not ROOM.match(head["page"]) or not set(head["offsets"]) <= {"mic", "pc"}:
+            raise ValueError("bad session")
+        self.app, self.node, self.id, self.page, self.began = app, node, head["s"], head["page"], float(head["began"])
+        self.names = {t: str(head["names"].get(t, ""))[:20] for t in head["offsets"]}
+        loop = asyncio.get_running_loop()
+        self.tr = Transcriber(app.model_, {t: int(v) for t, v in head["offsets"].items()},
+                              lambda *e: loop.call_soon_threadsafe(self._event, *e))
+        self.tr.start()
+        app.show(work={"page": self.page, "node": node})
+
+    def _event(self, kind, *a):
+        if self.app.work is not self:
+            return  # 그사이 끊겼다. 상대가 다시 보낼 것이므로 늦게 나온 결과는 버린다
+        reply = lambda head: self.app.send_audio(self.node, pack({**head, "s": self.id}))
+        if kind == "text":
+            track, start, text = a
+            self._write({"at": int((self.began + start / SR) * 1000), "text": text, "who": self.names[track], "k": f"{self.id}:{track}:{start}"})
+        elif kind == "ack":
+            reply({"t": "ack", "track": a[0], "upto": a[1]})
+        else:
+            self.close()
+            reply({"t": "done"} if kind == "done" else {"t": "no", "why": a[0]})
+
+    def _write(self, line):
+        lines = self.app.hub.doc(self.page).get("transcript", type=Array)
+        i = len(lines)
+        while i and lines[i - 1]["at"] > line["at"]:  # 두 트랙이 엇갈려 끝나도 말한 순서대로
+            i -= 1
+        lines.insert(i, line)
+
+    def close(self):
+        self.tr.cancelled = True
+        if self.app.work is self:
+            self.app.work = None
+            self.app.show(work=None)
+
+
+def receive(app, node, msg):
+    """다른 앱(또는 이 앱)에서 온 받아쓰기 메시지."""
+    m, body = unpack(msg)
+    t = m["t"]
+    if t in ("ack", "done", "no"):
+        if app.listen:
+            app.listen.on_message(node, m)
+        return
+    mine = app.work and app.work.node == node and app.work.id == m["s"]
+    if t == "start":
+        why = "그 PC에는 음성 인식 모델이 없어요." if app.model["state"] != "ready" else \
+              "그 PC는 다른 회의를 받아쓰고 있어요." if app.work and not mine else None
+        if why:
+            return app.send_audio(node, pack({"t": "no", "s": m["s"], "why": why}))
+        if mine:
+            app.work.close()
+        app.work = Work(app, node, m)
+    elif mine and t == "audio" and m["track"] in app.work.tr.at:
+        app.work.tr.feed(m["track"], body)
+    elif mine and t == "stop":
+        app.work.tr.finish()
+    elif mine and t == "cancel":
+        app.work.close()

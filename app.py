@@ -12,13 +12,15 @@ from starlette.staticfiles import StaticFiles
 from starlette.websockets import WebSocketDisconnect
 
 import connect_ai
-from recorder import Recorder
+import session
+from recorder import Model
 from sync import ROOM, Conn, Hub, Peers, make_invite, my_addresses, read_invite, team_id
 
 HERE = Path(__file__).parent  # 설치된 앱에서는 읽기 전용 자료 폴더
 # AppData가 아니라 홈 폴더: 스토어판 Claude는 AppData를 따로 보므로 MCP 서버가 server.json을 못 찾는다
 HOME = Path(os.environ.get("MEETING_NOTES_DIR") or Path.home() / ".meeting-notes")
 UI_PORT, PEER_PORT = int(os.environ.get("MEETING_NOTES_UI_PORT", 47600)), int(os.environ.get("MEETING_NOTES_PEER_PORT", 47602))
+WANT = HOME / "want-model"  # 설치할 때 "모델 받기"를 고르면 설치 프로그램이 만들어 둔다
 log = logging.getLogger("app")
 
 
@@ -59,9 +61,10 @@ class App:
         self.hub = self.peers = self.peer_task = self.ai_timer = None
         models = HERE / "models" if (HERE / "models").exists() else HOME / "models"
         models.mkdir(exist_ok=True)
-        self.recorder = Recorder(models, self._threadsafe(self.on_text), self._threadsafe(self.on_state))
+        self.model_ = Model(models)
+        self.listen = self.work = None  # 이 PC가 듣는 회의 / 이 PC의 모델로 받아쓰는 회의
         self.loop, self.quit = None, None
-        self.model = {"state": "ready" if self.recorder.path.exists() else "missing"}
+        self.model = {"state": "ready" if self.model_.path.exists() else "missing"}
 
     @staticmethod
     def _team(name, key=None, addrs=()):
@@ -86,8 +89,9 @@ class App:
         self.hub = Hub(HOME / "teams" / t["id"])
         self.local["peers"] = 0
         self.local["model"] = self.model
+        self.local["node"] = self.cfg["node"]
         self.peers = Peers(self.hub, t["key"], self.cfg["node"], PEER_PORT, t["seeds"],
-                           on_change=lambda n, hub=self.hub: hub.doc("local").get("s", type=Map).update({"peers": n}),
+                           on_change=self.on_links, on_audio=lambda node, msg: session.receive(self, node, msg),
                            beacon=not os.environ.get("MEETING_NOTES_NO_BEACON"))
         self.peer_task = asyncio.create_task(self._run_peers(self.peers, self.hub))
         self.keeper = asyncio.create_task(self.hub.housekeeping())
@@ -100,6 +104,8 @@ class App:
             hub.doc("local").get("s", type=Map)["offline"] = "다른 PC와 연결하는 통로를 열 수 없어요. 앱을 껐다 켜 보세요."
 
     async def close_team(self):
+        if self.work:
+            self.work.close()
         if self.hub:
             self.peer_task.cancel(); self.keeper.cancel()
             await asyncio.gather(self.peer_task, self.keeper, return_exceptions=True)
@@ -114,19 +120,33 @@ class App:
     async def get_model(self):
         self.set_model(state="downloading", percent=0)
         try:
-            await asyncio.to_thread(self.recorder.download, self._threadsafe(
+            await asyncio.to_thread(self.model_.download, self._threadsafe(
                 lambda p: self.model["state"] == "downloading" and self.set_model(state="downloading", percent=p)))
             self.set_model(state="ready")
-            await asyncio.to_thread(self.recorder.load)
+            WANT.unlink(missing_ok=True)
+            await asyncio.to_thread(self.model_.load)
         except Exception:
             log.exception("모델 받기 실패")
             self.set_model(state="missing", error="내려받지 못했어요. 인터넷 연결과 남은 저장 공간(2GB)을 확인하고 다시 눌러 주세요.")
 
-    def on_text(self, page, at, text):
-        self.hub.doc(page).get("transcript", type=Array).append({"at": int(at * 1000), "text": text})
+    def show(self, **values):
+        for k, v in values.items():
+            if self.local.get(k) != v:
+                self.local[k] = v
 
-    def on_state(self, page, state, warning):
-        self.local["rec"] = {"page": page, "state": state, "warning": warning}
+    def on_links(self, count):
+        self.show(peers=count)
+        if self.work and not self.link_to(self.work.node):
+            self.work.close()  # 듣던 PC와 끊겼다. 다시 연결되면 그쪽이 이어서 보낸다
+
+    def link_to(self, node):
+        return self if node == self.cfg["node"] else self.peers.link_to(node)
+
+    def send_audio(self, node, msg):
+        if node == self.cfg["node"]:
+            session.receive(self, node, msg)
+        else:
+            self.peers.send_audio(node, msg)
 
     # --- AI ---
     def ai(self, request, page, act):
@@ -171,7 +191,7 @@ async def state(_, q):
 
 @api
 async def team(_, b):
-    if app.recorder.active:
+    if not b.get("rename") and app.listen and not app.listen.task.done():
         raise ValueError("받아쓰기를 먼저 멈춰 주세요")
     if b.get("code"):
         d = read_invite(b["code"])
@@ -201,11 +221,29 @@ async def record(_, b):
     if b["on"]:
         if not any(p["meeting_id"] == b["page"] for p in app.pages()):
             raise ValueError("없는 회의예요")
+        if app.listen and not app.listen.task.done():
+            raise ValueError("이미 받아쓰는 중이에요")
+        check_worker(b["worker"])
+        names = {"mic": str(b["name"]), "pc": "상대방"} if b["mode"] == "call" else {"mic": ""}
+        app.listen = session.Listen(app, b["page"], names, b["worker"])
+    elif app.listen:
+        app.listen.stop()
+    return {"ok": True}
+
+
+def check_worker(node):
+    if node == app.cfg["node"]:
         if app.model["state"] != "ready":
-            raise ValueError("음성 인식 파일을 먼저 받아 주세요")
-        app.recorder.start(b["page"])
-    else:
-        app.recorder.stop()
+            raise ValueError("이 PC에는 음성 인식 모델이 없어요")
+    elif not app.peers.link_to(node):
+        raise ValueError("그 PC와 연결되어 있지 않아요")
+
+
+@api
+async def worker(_, b):
+    check_worker(b["worker"])
+    if app.listen and not app.listen.task.done():
+        app.listen.move(b["worker"])
     return {"ok": True}
 
 
@@ -234,7 +272,8 @@ async def ai_meeting(request, q):
     if not page:
         raise ValueError("회의를 찾을 수 없어요")
     doc = app.hub.doc(want)
-    lines = [f"[{fmt(x['at'], '%H:%M')}] {x['text']}" for x in doc.get("transcript", type=Array).to_py()]
+    once = {x.get("k") or i: x for i, x in enumerate(doc.get("transcript", type=Array).to_py())}  # 끊겼다 이어질 때 생긴 중복 제거
+    lines = [f"[{fmt(x['at'], '%H:%M')}] {x['who'] + ': ' if x.get('who') else ''}{x['text']}" for x in once.values()]
     rec = app.local.get("rec") or {}
     app.ai(request, want, "정리하는 중")
     return {**page, "created": fmt(page["created"]), "still_recording": rec.get("page") == want and bool(rec.get("state")),
@@ -313,7 +352,7 @@ def with_headers(inner):
 web = with_headers(Starlette(routes=[
     Route("/", index), WebSocketRoute("/ws/{room}", ws),
     Route("/api/state", state), Route("/api/team", team, methods=["POST"]),
-    Route("/api/record", record, methods=["POST"]), Route("/api/model", model, methods=["POST"]), Route("/api/connect-ai", connect, methods=["POST"]),
+    Route("/api/record", record, methods=["POST"]), Route("/api/worker", worker, methods=["POST"]), Route("/api/model", model, methods=["POST"]), Route("/api/connect-ai", connect, methods=["POST"]),
     Route("/api/ai/meetings", ai_meetings), Route("/api/ai/meeting", ai_meeting),
     Route("/api/ai/summary", ai_summary, methods=["POST"]),
     Mount("/", StaticFiles(directory=HERE / "web/dist", check_dir=False)),
@@ -327,14 +366,14 @@ async def main(sock, ready):
     serving = asyncio.create_task(server.serve(sockets=[sock]))
     write_json(HOME / "server.json", {"port": UI_PORT, "token": app.token})
     if app.model["state"] == "ready":
-        threading.Thread(target=lambda: suppress_all(app.recorder.load), daemon=True).start()
+        threading.Thread(target=lambda: suppress_all(app.model_.load), daemon=True).start()
+    elif WANT.exists():
+        app.model_task = asyncio.create_task(app.get_model())
     ready.set()
     await app.quit.wait()
-    app.recorder.stop()  # 마지막에 한 말까지 적고 끝낸다
-    for _ in range(600):
-        if not app.recorder.active:
-            break
-        await asyncio.sleep(.1)
+    if app.listen:
+        app.listen.stop()  # 마지막에 한 말까지 적고 끝낸다
+        await asyncio.wait([app.listen.task], timeout=60)
     await asyncio.sleep(0)
     (HOME / "server.json").unlink(missing_ok=True)
     await app.close_team()
@@ -355,7 +394,7 @@ def run():
         return
     HOME.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(level=logging.INFO, filename=HOME / "app.log", encoding="utf-8", format="%(asctime)s %(name)s %(message)s")
-    for noisy in ("websockets", "uvicorn"):
+    for noisy in ("websockets", "uvicorn", "httpx2", "httpx"):
         logging.getLogger(noisy).setLevel(logging.WARNING)
     sock = socket.socket()
     try:
