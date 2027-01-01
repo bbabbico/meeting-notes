@@ -1,0 +1,387 @@
+"""회의록 앱. 창 + 이 PC 전용 웹서버(127.0.0.1) + P2P + 받아쓰기."""
+import asyncio, base64, hmac, json, logging, os, re, secrets, socket, sys, threading, time, urllib.parse
+from contextlib import suppress
+from pathlib import Path
+
+import uvicorn
+from pycrdt import Array, Map, XmlElement, XmlFragment, XmlText
+from starlette.applications import Starlette
+from starlette.responses import JSONResponse, RedirectResponse
+from starlette.routing import Mount, Route, WebSocketRoute
+from starlette.staticfiles import StaticFiles
+from starlette.websockets import WebSocketDisconnect
+
+import connect_ai
+from recorder import Recorder
+from sync import ROOM, Conn, Hub, Peers, make_invite, my_addresses, read_invite, team_id
+
+HERE = Path(__file__).parent  # 설치된 앱에서는 읽기 전용 자료 폴더
+# AppData가 아니라 홈 폴더: 스토어판 Claude는 AppData를 따로 보므로 MCP 서버가 server.json을 못 찾는다
+HOME = Path(os.environ.get("MEETING_NOTES_DIR") or Path.home() / ".meeting-notes")
+UI_PORT, PEER_PORT = int(os.environ.get("MEETING_NOTES_UI_PORT", 47600)), int(os.environ.get("MEETING_NOTES_PEER_PORT", 47602))
+log = logging.getLogger("app")
+
+
+def write_json(path, data):
+    tmp = path.with_suffix(".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1), "utf-8")
+    os.replace(tmp, path)
+
+
+def xml_text(node, depth=0) -> str:
+    """문서(ProseMirror XML)를 AI가 읽을 글로. 서식은 버리고 제목/목록 표시만 남긴다."""
+    if isinstance(node, XmlText):
+        return "".join(t for t, _ in node.diff() if isinstance(t, str))
+    tag = node.tag if isinstance(node, XmlElement) else ""
+    kids = [xml_text(c, depth + (tag == "blockGroup")) for c in node.children]
+    if tag in ("blockGroup", "blockContainer", "", "table"):
+        return "\n".join(k for k in kids if k.strip())
+    if tag == "tableRow":
+        return "| " + " | ".join(k.replace("\n", " ") for k in kids) + " |"
+    text = "".join(kids)
+    if tag == "heading":
+        return "#" * int(float(node.attributes.get("level") or 1)) + " " + text
+    if tag == "checkListItem":
+        return "  " * (depth - 1) + ("- [x] " if str(node.attributes.get("checked")).lower() == "true" else "- [ ] ") + text
+    return "  " * (depth - 1) + "- " + text if tag.endswith("ListItem") else text
+
+
+class App:
+    def __init__(self):
+        HOME.mkdir(parents=True, exist_ok=True)
+        self.cfg_path, self.token = HOME / "config.json", secrets.token_urlsafe(24)
+        try:
+            self.cfg = json.loads(self.cfg_path.read_text("utf-8"))
+        except FileNotFoundError:
+            self.cfg = {"node": secrets.token_hex(8), "teams": [self._team("내 회의록")]}
+            self.cfg["current"] = self.cfg["teams"][0]["id"]
+            write_json(self.cfg_path, self.cfg)
+        self.hub = self.peers = self.peer_task = self.ai_timer = None
+        models = HERE / "models" if (HERE / "models").exists() else HOME / "models"
+        models.mkdir(exist_ok=True)
+        self.recorder = Recorder(models, self._threadsafe(self.on_text), self._threadsafe(self.on_state))
+        self.loop, self.quit = None, None
+        self.model = {"state": "ready" if self.recorder.path.exists() else "missing"}
+
+    @staticmethod
+    def _team(name, key=None, addrs=()):
+        key = key or base64.urlsafe_b64encode(os.urandom(32)).decode()
+        return {"id": team_id(key), "name": name, "key": key, "seeds": list(addrs)}
+
+    def _threadsafe(self, fn):
+        return lambda *a: self.loop.call_soon_threadsafe(fn, *a)
+
+    @property
+    def team(self):
+        return next(t for t in self.cfg["teams"] if t["id"] == self.cfg["current"])
+
+    @property
+    def local(self):
+        return self.hub.doc("local").get("s", type=Map)
+
+    # --- 팀 ---
+    async def open_team(self):
+        await self.close_team()
+        t = self.team
+        self.hub = Hub(HOME / "teams" / t["id"])
+        self.local["peers"] = 0
+        self.local["model"] = self.model
+        self.peers = Peers(self.hub, t["key"], self.cfg["node"], PEER_PORT, t["seeds"],
+                           on_change=lambda n, hub=self.hub: hub.doc("local").get("s", type=Map).update({"peers": n}),
+                           beacon=not os.environ.get("MEETING_NOTES_NO_BEACON"))
+        self.peer_task = asyncio.create_task(self._run_peers(self.peers, self.hub))
+        self.keeper = asyncio.create_task(self.hub.housekeeping())
+
+    async def _run_peers(self, peers, hub):
+        try:
+            await peers.run()
+        except OSError as e:  # 포트가 막혀 있어도 혼자 쓰는 데는 지장 없게
+            log.error("다른 앱과 연결할 수 없음: %s", e)
+            hub.doc("local").get("s", type=Map)["offline"] = "다른 PC와 연결하는 통로를 열 수 없어요. 앱을 껐다 켜 보세요."
+
+    async def close_team(self):
+        if self.hub:
+            self.peer_task.cancel(); self.keeper.cancel()
+            await asyncio.gather(self.peer_task, self.keeper, return_exceptions=True)
+            self.hub.save()
+
+    # --- 받아쓰기 ---
+    def set_model(self, **state):
+        if state != self.model:
+            self.model = state
+            self.local["model"] = state
+
+    async def get_model(self):
+        self.set_model(state="downloading", percent=0)
+        try:
+            await asyncio.to_thread(self.recorder.download, self._threadsafe(
+                lambda p: self.model["state"] == "downloading" and self.set_model(state="downloading", percent=p)))
+            self.set_model(state="ready")
+            await asyncio.to_thread(self.recorder.load)
+        except Exception:
+            log.exception("모델 받기 실패")
+            self.set_model(state="missing", error="내려받지 못했어요. 인터넷 연결과 남은 저장 공간(2GB)을 확인하고 다시 눌러 주세요.")
+
+    def on_text(self, page, at, text):
+        self.hub.doc(page).get("transcript", type=Array).append({"at": int(at * 1000), "text": text})
+
+    def on_state(self, page, state, warning):
+        self.local["rec"] = {"page": page, "state": state, "warning": warning}
+
+    # --- AI ---
+    def ai(self, request, page, act):
+        raw = urllib.parse.unquote(request.headers.get("x-ai", ""))
+        name = "클로드" if "claude" in raw.lower() else "GPT" if re.search("codex|openai|chatgpt", raw, re.I) else raw[:20] or "AI"
+        if self.ai_timer:
+            self.ai_timer.cancel()
+        self.local["ai"] = {"name": name, "page": page, "act": act} if act else None
+        # 읽기만 하고 저장을 안 하면 표시가 영영 남으므로 3분 뒤 지운다
+        self.ai_timer = self.loop.call_later(180, lambda: self.local.update({"ai": None})) if act else None
+
+    def pages(self):
+        pages = self.hub.doc("workspace").get("pages", type=Map).to_py()
+        rows = [{"meeting_id": i, "title": p.get("title") or "제목 없음", "created": p.get("created", 0)}
+                for i, p in pages.items() if ROOM.match(i) and not p.get("trashed")]
+        return sorted(rows, key=lambda r: -r["created"])
+
+
+app = App()
+fmt = lambda ms, f="%Y-%m-%d %H:%M": time.strftime(f, time.localtime(ms / 1000))
+
+
+def api(fn):
+    async def wrapped(request):
+        # 쿠키(우리 창) 또는 헤더(MCP)에 토큰이 없으면 거절: 다른 웹사이트가 127.0.0.1로 찔러도 안 열린다
+        given = request.headers.get("x-token") or request.cookies.get("mn") or ""
+        if not hmac.compare_digest(given.encode(), app.token.encode()):
+            return JSONResponse({"error": "권한이 없어요"}, 403)
+        try:
+            return JSONResponse(await fn(request, await request.json() if request.method == "POST" else request.query_params))
+        except (ValueError, KeyError, RuntimeError) as e:
+            return JSONResponse({"error": str(e)}, 400)
+    return wrapped
+
+
+@api
+async def state(_, q):
+    t = app.team
+    return {"teams": [{"id": x["id"], "name": x["name"]} for x in app.cfg["teams"]], "current": t["id"],
+            "invite": make_invite(t["key"], t["name"], my_addresses(), PEER_PORT)}
+
+
+@api
+async def team(_, b):
+    if app.recorder.active:
+        raise ValueError("받아쓰기를 먼저 멈춰 주세요")
+    if b.get("code"):
+        d = read_invite(b["code"])
+        t = app._team(d["name"], d["key"], d["addrs"])
+        old = next((x for x in app.cfg["teams"] if x["id"] == t["id"]), None)
+        if old:
+            old["seeds"] = [list(s) for s in {tuple(s) for s in old["seeds"] + t["seeds"]}]
+        else:
+            app.cfg["teams"].append(t)
+        target = t["id"]
+    elif b.get("rename"):
+        app.team["name"], target = str(b["rename"])[:60], None
+    else:
+        target = b["id"]
+        if all(x["id"] != target for x in app.cfg["teams"]):
+            raise ValueError("없는 팀이에요")
+    if target:
+        app.cfg["current"] = target
+    write_json(app.cfg_path, app.cfg)
+    if target:
+        await app.open_team()
+    return {"ok": True}
+
+
+@api
+async def record(_, b):
+    if b["on"]:
+        if not any(p["meeting_id"] == b["page"] for p in app.pages()):
+            raise ValueError("없는 회의예요")
+        if app.model["state"] != "ready":
+            raise ValueError("음성 인식 파일을 먼저 받아 주세요")
+        app.recorder.start(b["page"])
+    else:
+        app.recorder.stop()
+    return {"ok": True}
+
+
+@api
+async def model(_, b):
+    if app.model["state"] == "missing":
+        app.model_task = asyncio.create_task(app.get_model())
+    return {"ok": True}
+
+
+@api
+async def connect(_, b):
+    return {"results": await asyncio.to_thread(connect_ai.connect)}
+
+
+@api
+async def ai_meetings(request, q):
+    return [{**p, "created": fmt(p["created"])} for p in app.pages()[:100]]
+
+
+@api
+async def ai_meeting(request, q):
+    pages, current = app.pages(), app.local.get("viewing")
+    want = q.get("id") or (current if any(p["meeting_id"] == current for p in pages) else None) or (pages and pages[0]["meeting_id"])
+    page = next((p for p in pages if p["meeting_id"] == want), None)
+    if not page:
+        raise ValueError("회의를 찾을 수 없어요")
+    doc = app.hub.doc(want)
+    lines = [f"[{fmt(x['at'], '%H:%M')}] {x['text']}" for x in doc.get("transcript", type=Array).to_py()]
+    rec = app.local.get("rec") or {}
+    app.ai(request, want, "정리하는 중")
+    return {**page, "created": fmt(page["created"]), "still_recording": rec.get("page") == want and bool(rec.get("state")),
+            "notes": xml_text(doc.get("doc", type=XmlFragment)), "transcript": "\n".join(lines)}
+
+
+@api
+async def ai_summary(request, b):
+    page, md = b["id"], str(b["markdown"]).strip()
+    if not any(p["meeting_id"] == page for p in app.pages()):
+        raise ValueError("회의를 찾을 수 없어요. get_meeting이 준 meeting_id를 쓰세요")
+    if not md or len(md) > 200_000:
+        raise ValueError("정리본이 비었거나 너무 길어요")
+    app.ai(request, page, "정리본 쓰는 중")
+    # 마크다운 -> 문서 변환은 편집기가 가장 정확하므로 창에 맡기고, 창이 처리하면 지워진다
+    inbox, key = app.hub.doc("local").get("inbox", type=Map), secrets.token_hex(6)
+    inbox[key] = {"page": page, "markdown": md}
+    try:
+        for _ in range(200):
+            await asyncio.sleep(.1)
+            if key not in inbox:
+                break
+        else:
+            del inbox[key]
+            raise ValueError("앱 창이 응답하지 않아 저장하지 못했어요")
+    finally:
+        app.ai(request, page, None)
+    return {"ok": True}
+
+
+async def ws(sock):
+    room, origin = sock.path_params["room"], urllib.parse.urlsplit(sock.headers.get("origin", "")).netloc
+    ok = hmac.compare_digest((sock.cookies.get("mn") or "").encode(), app.token.encode())
+    if not ok or origin != sock.headers.get("host") or not ROOM.match(room):
+        return await sock.close(4403)
+    await sock.accept()
+    hub = app.hub
+
+    async def send(_, msg):
+        await sock.send_bytes(msg)
+    conn = Conn(send, room)
+    hub.add(conn)
+    try:
+        while not conn.writer.done() and hub is app.hub:
+            hub.receive(conn, room, await sock.receive_bytes())
+    except (WebSocketDisconnect, RuntimeError):
+        pass
+    finally:
+        hub.remove(conn)
+        with suppress(RuntimeError, WebSocketDisconnect):
+            await sock.close()
+
+
+async def index(request):
+    if "k" in request.query_params:
+        r = RedirectResponse("/")
+        if hmac.compare_digest(request.query_params["k"].encode(), app.token.encode()):
+            r.set_cookie("mn", app.token, httponly=True, samesite="strict")
+        return r
+    return await StaticFiles(directory=HERE / "web/dist").get_response("index.html", request.scope)
+
+
+CSP = b"default-src 'self'; style-src 'self' 'unsafe-inline'; img-src https: data: blob:; font-src 'self' data:; connect-src 'self' ws://127.0.0.1:*; frame-ancestors 'none'"
+
+
+def with_headers(inner):
+    async def asgi(scope, receive, send):
+        async def send2(m):
+            if m["type"] == "http.response.start":
+                m["headers"] = [*m["headers"], (b"content-security-policy", CSP), (b"cache-control", b"no-cache")]
+            await send(m)
+        await inner(scope, receive, send2)
+    return asgi
+
+
+web = with_headers(Starlette(routes=[
+    Route("/", index), WebSocketRoute("/ws/{room}", ws),
+    Route("/api/state", state), Route("/api/team", team, methods=["POST"]),
+    Route("/api/record", record, methods=["POST"]), Route("/api/model", model, methods=["POST"]), Route("/api/connect-ai", connect, methods=["POST"]),
+    Route("/api/ai/meetings", ai_meetings), Route("/api/ai/meeting", ai_meeting),
+    Route("/api/ai/summary", ai_summary, methods=["POST"]),
+    Mount("/", StaticFiles(directory=HERE / "web/dist", check_dir=False)),
+]))
+
+
+async def main(sock, ready):
+    app.loop, app.quit = asyncio.get_running_loop(), asyncio.Event()
+    await app.open_team()
+    server = uvicorn.Server(uvicorn.Config(web, log_config=None, lifespan="off", ws_max_size=64 * 2**20, timeout_graceful_shutdown=1))
+    serving = asyncio.create_task(server.serve(sockets=[sock]))
+    write_json(HOME / "server.json", {"port": UI_PORT, "token": app.token})
+    if app.model["state"] == "ready":
+        threading.Thread(target=lambda: suppress_all(app.recorder.load), daemon=True).start()
+    ready.set()
+    await app.quit.wait()
+    app.recorder.stop()  # 마지막에 한 말까지 적고 끝낸다
+    for _ in range(600):
+        if not app.recorder.active:
+            break
+        await asyncio.sleep(.1)
+    await asyncio.sleep(0)
+    (HOME / "server.json").unlink(missing_ok=True)
+    await app.close_team()
+    server.should_exit = True
+    await serving
+
+
+def suppress_all(fn):
+    try:
+        fn()
+    except Exception:
+        log.exception("모델 준비 실패")
+
+
+def run():
+    if "--disconnect-ai" in sys.argv:  # 제거 프로그램이 부른다
+        connect_ai.connect(entry=None)
+        return
+    HOME.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(level=logging.INFO, filename=HOME / "app.log", encoding="utf-8", format="%(asctime)s %(name)s %(message)s")
+    for noisy in ("websockets", "uvicorn"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
+    sock = socket.socket()
+    try:
+        sock.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        sock.bind(("127.0.0.1", UI_PORT))
+    except OSError:
+        import ctypes
+        ctypes.windll.user32.MessageBoxW(0, "회의록 앱이 이미 켜져 있어요.", "회의록", 0x40)
+        return
+    ready = threading.Event()
+    thread = threading.Thread(target=lambda: asyncio.run(main(sock, ready)))
+    thread.start()
+    if not ready.wait(30):
+        os._exit(1)
+    url = f"http://127.0.0.1:{UI_PORT}/?k={app.token}"
+    if "--no-window" in sys.argv:  # 테스트용
+        print(url, flush=True)
+        thread.join()
+        return
+    import webview
+    webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
+    webview.create_window("회의록", url, width=1280, height=820, min_size=(760, 520), text_select=True)
+    webview.start(private_mode=False, storage_path=str(HOME / "webview"))
+    app.loop.call_soon_threadsafe(app.quit.set)
+    thread.join()
+
+
+if __name__ == "__main__":
+    run()

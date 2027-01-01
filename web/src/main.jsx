@@ -1,0 +1,288 @@
+import "pretendard/dist/web/variable/pretendardvariable-dynamic-subset.css";
+import "@blocknote/mantine/style.css";
+import "./style.css";
+import { useEffect, useRef, useState } from "react";
+import { createRoot } from "react-dom/client";
+import { BlockNoteView } from "@blocknote/mantine";
+import {
+  RiAddLine, RiArrowGoBackLine, RiCloseLine, RiDeleteBinLine, RiFileTextLine, RiMicLine, RiSparkling2Line,
+  RiStopFill, RiTeamLine, RiExpandUpDownLine, RiSideBarLine,
+} from "react-icons/ri";
+import { api, local, makeEditor, me, openRoom, pages, rename, setActivity, status, useInbox, usePeople, useY, workspace } from "./data.js";
+
+const titleOf = (p) => p?.title || "제목 없음";
+const dark = matchMedia("(prefers-color-scheme: dark)");
+
+function doing(p, all, page) {
+  const where = p.page && p.page !== page && all[p.page] ? `${titleOf(all[p.page])}에서 ` : "";
+  if (p.act === "typing") return where + (p.where ? `‘${p.where}’ 쓰는 중` : "글 쓰는 중");
+  if (p.rec) return (all[p.rec] && p.rec !== page ? `${titleOf(all[p.rec])} ` : "") + "받아쓰는 중";
+  if (p.act === "idle") return "자리 비움";
+  return p.page ? (where ? where.replace("에서 ", " ") : "이 문서 ") + "보는 중" : "둘러보는 중";
+}
+
+const Avatar = ({ p, size = 22 }) => (
+  <span className={"avatar" + (p.act === "idle" ? " idle" : "")} style={{ "--c": p.color, width: size, height: size, fontSize: size * .5 }} title={p.name}>{[...p.name][0]}</span>
+);
+
+function App() {
+  const all = useY(pages), s = useY(status), people = usePeople();
+  const [page, setPage] = useState(localStorage.getItem("page"));
+  const [dialog, setDialog] = useState(me.name ? null : "name");
+  const [side, setSide] = useState(true), [panel, setPanel] = useState(true);
+  const [error, setError] = useState(null), [team, setTeam] = useState(null);
+  const open = useRef(null), typing = useRef(null);
+  useInbox(open);
+
+  const list = Object.entries(all).filter(([, p]) => !p.trashed).sort((a, b) => b[1].created - a[1].created);
+  const current = all[page] && !all[page].trashed ? page : null;
+  const rec = s.rec?.state ? s.rec : null;
+  const go = (id) => { setPage(id); localStorage.setItem("page", id); };
+  const run = (job) => job.catch((e) => setError(e.message));
+  const loadTeam = () => run(api("state").then(setTeam));
+  useEffect(() => { loadTeam(); }, []);
+
+  // AI가 "지금 보고 있는 회의"를 알 수 있게
+  useEffect(() => { const f = () => status.set("viewing", current); local.provider.synced ? f() : local.provider.once("sync", f); }, [current]);
+
+  // 내가 뭘 하는지 다른 사람에게 알리기
+  const [act, setAct] = useState({ act: "viewing" });
+  useEffect(() => { setActivity({ ...act, page: current, rec: rec?.page ?? null, ai: s.ai ?? null }); }, [act, current, rec?.page, JSON.stringify(s.ai)]);
+  useEffect(() => {
+    let t;
+    const awake = () => { clearTimeout(t); t = setTimeout(() => setAct({ act: "idle" }), 90000); setAct((a) => (a.act === "idle" ? { act: "viewing" } : a)); };
+    awake();
+    addEventListener("pointermove", awake); addEventListener("keydown", awake);
+    return () => { clearTimeout(t); removeEventListener("pointermove", awake); removeEventListener("keydown", awake); };
+  }, []);
+  const onType = (where) => {
+    clearTimeout(typing.current);
+    setAct((a) => (a.act === "typing" && a.where === where ? a : { act: "typing", where }));
+    typing.current = setTimeout(() => setAct({ act: "viewing" }), 3000);
+  };
+
+  const create = () => {
+    const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), (n) => (n % 36).toString(36)).join("");
+    pages.set(id, { title: "", created: Date.now() });
+    go(id);
+  };
+  const update = (id, patch) => pages.set(id, { ...pages.get(id), ...patch });
+  const trashed = Object.entries(all).filter(([, p]) => p.trashed);
+  const helpers = people.filter((p) => p.ai);
+  const teamName = team?.teams.find((t) => t.id === team.current)?.name ?? "";
+
+  return (
+    <div className="app">
+      {side && (
+        <aside className="side">
+          <button className="team" onClick={() => setDialog("team")}>
+            <span className="teamIcon">{[...teamName][0]}</span><b>{teamName}</b><RiExpandUpDownLine />
+          </button>
+          <button className="row" onClick={create}><RiAddLine />새 회의</button>
+          <button className="row" onClick={() => setDialog("ai")}><RiSparkling2Line />AI 연결</button>
+
+          <h2>회의</h2>
+          <nav>
+            {list.map(([id, p]) => (
+              <div key={id} className={"row page" + (id === current ? " on" : "")}>
+                <button onClick={() => go(id)} aria-current={id === current ? "page" : undefined}><RiFileTextLine /><span>{titleOf(p)}</span></button>
+                {people.some((x) => x.rec === id) && <i className="dot" title="받아쓰는 중" />}
+                <span className="stack">{people.filter((x) => !x.me && x.page === id).slice(0, 3).map((x) => <Avatar key={x.id} p={x} size={16} />)}</span>
+                <button className="icon" aria-label={`${titleOf(p)} 휴지통으로`} title="휴지통으로" disabled={people.some((x) => x.rec === id)} onClick={() => update(id, { trashed: true })}><RiDeleteBinLine /></button>
+              </div>
+            ))}
+            {trashed.length > 0 && (
+              <details>
+                <summary>휴지통 {trashed.length}</summary>
+                {trashed.map(([id, p]) => (
+                  <div key={id} className="row page"><span className="name">{titleOf(p)}</span>
+                    <button className="icon show" aria-label={`${titleOf(p)} 되살리기`} title="되살리기" onClick={() => update(id, { trashed: false })}><RiArrowGoBackLine /></button></div>
+                ))}
+              </details>
+            )}
+          </nav>
+
+          <section className="people" aria-label="함께 있는 사람">
+            <h2>{s.offline ? "연결 안 됨" : s.peers ? `다른 앱 ${s.peers}대와 연결됨` : "지금은 혼자예요"}</h2>
+            {people.map((p) => (
+              <button key={p.id} className="person" onClick={() => (p.me ? setDialog("name") : p.page && all[p.page] && go(p.page))}>
+                <Avatar p={p} size={26} /><span><b>{p.name}{p.me && " (나)"}</b><small>{doing(p, all, current)}</small></span>
+              </button>
+            ))}
+            {helpers.map((p) => (
+              <div key={"ai" + p.id} className="person"><span className="avatar bot"><RiSparkling2Line /></span>
+                <span><b>{p.ai.name}{!p.me && ` · ${p.name}`}</b><small>{all[p.ai.page] && p.ai.page !== current ? `${titleOf(all[p.ai.page])} ` : ""}{p.ai.act}</small></span></div>
+            ))}
+            {s.offline && <p className="hint">{s.offline}</p>}
+          </section>
+        </aside>
+      )}
+
+      <main>
+        <header className="bar">
+          <button className="icon show" aria-label="사이드바 접기/펴기" onClick={() => setSide(!side)}><RiSideBarLine /></button>
+          <span className="crumb">{current && titleOf(all[current])}</span>
+          <span className="stack">{people.filter((p) => p.page === current && current).map((p) => <Avatar key={p.id} p={p} size={24} />)}</span>
+          <button className="text" onClick={() => setDialog("team")}><RiTeamLine />초대</button>
+          <button className={"text" + (panel ? " on" : "")} aria-pressed={panel} onClick={() => setPanel(!panel)}><RiMicLine />받아쓰기</button>
+        </header>
+        {current ? (
+          <Page key={current} id={current} p={all[current]} update={update} open={open} onType={onType} panel={panel} people={people}
+            rec={s.rec} model={s.model} run={run} onAI={() => setDialog("ai")} />
+        ) : (
+          <div className="empty"><h1>{list.length ? "회의를 골라 주세요" : "첫 회의를 만들어 보세요"}</h1>
+            <p>받아적은 말과 함께 쓰는 문서가 한곳에 모여요.</p><button className="primary" onClick={create}><RiAddLine />새 회의</button></div>
+        )}
+      </main>
+
+      {dialog === "name" && <NameDialog onClose={() => setDialog(null)} />}
+      {dialog === "team" && team && <TeamDialog team={team} reload={loadTeam} onClose={() => setDialog(null)} />}
+      {dialog === "ai" && <AIDialog onClose={() => setDialog(null)} />}
+      {error && <div className="toast" role="alert">{error}<button className="icon show" aria-label="닫기" onClick={() => setError(null)}><RiCloseLine /></button></div>}
+    </div>
+  );
+}
+
+function Page(props) {
+  const [ready, setReady] = useState(null);
+  useEffect(() => {
+    const room = openRoom(props.id);
+    room.provider.once("sync", () => setReady({ room, editor: makeEditor(room) }));
+    return () => { props.open.current = null; room.close(); };
+  }, []);
+  return ready ? <Opened {...props} {...ready} /> : <div className="body" />;
+}
+
+function Opened({ id, p, update, open, onType, panel, people, rec, model, run, onAI, room, editor }) {
+  const title = useRef(null);
+  const [theme, setTheme] = useState(dark.matches ? "dark" : "light");
+  useEffect(() => { open.current = { room, editor }; if (!p.title) title.current.focus(); }, []);
+  useEffect(() => { const f = () => setTheme(dark.matches ? "dark" : "light"); dark.addEventListener("change", f); return () => dark.removeEventListener("change", f); }, []);
+
+  const typed = () => {
+    let heading = "";
+    try {
+      const at = editor.getTextCursorPosition().block.id;
+      editor.forEachBlock((b) => {
+        if (b.type === "heading") heading = b.content.map((c) => c.text ?? "").join("");
+        return b.id !== at;
+      });
+    } catch { /* 커서가 글 밖에 있음 */ }
+    onType(heading.slice(0, 20));
+  };
+  return (
+    <div className="body">
+      <div className="doc">
+        <div className="sheet">
+          <textarea ref={title} className="title" rows={1} aria-label="회의 제목" placeholder="제목 없음" value={p.title}
+            onChange={(e) => { update(id, { title: e.target.value.replace(/\n/g, "") }); onType("제목"); }}
+            onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); editor.focus(); } }} />
+          <p className="meta">{new Date(p.created).toLocaleString("ko", { dateStyle: "long", timeStyle: "short" })}</p>
+          <div onKeyDown={(e) => { if (!e.ctrlKey && !e.metaKey && (e.key.length === 1 || ["Enter", "Backspace", "Delete", "Process"].includes(e.key))) typed(); }} onInput={typed}>
+            <BlockNoteView editor={editor} theme={theme} />
+          </div>
+        </div>
+      </div>
+      {panel && <Transcript id={id} room={room} rec={rec} model={model} people={people} run={run} onAI={onAI} />}
+    </div>
+  );
+}
+
+function Transcript({ id, room, rec, model, people, run, onAI }) {
+  const lines = useY(room.doc.getArray("transcript"));
+  const box = useRef(null), stick = useRef(true);
+  const mine = rec?.page === id ? rec : null;
+  const other = people.find((p) => !p.me && p.rec === id);
+  const elsewhere = rec?.state && rec.page !== id;
+  useEffect(() => { if (stick.current) box.current.scrollTop = box.current.scrollHeight; }, [lines.length]);
+  const time = (t) => new Date(t).toLocaleTimeString("ko", { hour: "2-digit", minute: "2-digit", hour12: false });
+  return (
+    <aside className="panel" aria-label="받아쓰기">
+      {model?.state !== "ready" && (
+        <div className="setup">
+          {model?.state === "downloading" ? <><label>음성 인식 파일 받는 중 {model.percent}%<progress max="100" value={model.percent} /></label></>
+            : <><button className="primary" disabled={!model} onClick={() => run(api("model", {}))}>음성 인식 준비하기</button>
+              <p className="hint">처음 한 번만 1.5GB를 내려받아요. 그다음부터는 인터넷 없이도 받아써요.</p></>}
+          {model?.error && <p className="warn" role="alert">{model.error}</p>}
+        </div>
+      )}
+      {model?.state === "ready" && <div className="control">
+        {mine?.state === "recording" ? <button className="stop" onClick={() => run(api("record", { page: id, on: false }))}><RiStopFill />멈추기</button>
+          : <button className="primary" disabled={!!other || !!rec?.state} onClick={() => run(api("record", { page: id, on: true }))}><RiMicLine />받아쓰기 시작</button>}
+        <span role="status">{mine?.state === "recording" ? <><i className="dot" />듣고 있어요</> : mine?.state === "finishing" ? "마지막 말을 적는 중"
+          : other ? `${other.name} 님이 받아쓰는 중` : elsewhere ? "다른 회의를 받아쓰는 중" : ""}</span>
+      </div>}
+      {mine?.warning && <p className="warn" role="alert">{mine.warning}</p>}
+      <div className="lines" ref={box} onScroll={(e) => { const b = e.currentTarget; stick.current = b.scrollHeight - b.scrollTop - b.clientHeight < 40; }}>
+        {lines.length ? lines.map((l, i) => <p key={i}><time>{time(l.at)}</time>{l.text}</p>)
+          : <p className="hint">{mine?.state ? "첫 문장은 말을 시작하고 15초쯤 뒤에 떠요." : "시작하면 이 PC의 마이크로 들은 말이 여기에 적혀요. 소리는 PC 밖으로 나가지 않아요."}</p>}
+      </div>
+      {lines.length > 0 && <p className="tip">클로드나 ChatGPT에 <b>“회의록 정리해줘”</b>라고 하면 왼쪽 문서에 정리돼요. <button onClick={onAI}>AI 연결하기</button></p>}
+    </aside>
+  );
+}
+
+function Dialog({ title, onClose, locked, children }) {
+  const ref = useRef(null);
+  useEffect(() => { ref.current.showModal(); }, []);
+  return (
+    <dialog ref={ref} aria-label={title} onCancel={(e) => { if (locked) e.preventDefault(); }} onClose={onClose} onMouseDown={(e) => { if (!locked && e.target === ref.current) ref.current.close(); }}>
+      <div><h1>{title}</h1>{children}</div>
+    </dialog>
+  );
+}
+
+function NameDialog({ onClose }) {
+  const [name, setName] = useState(me.name);
+  return (
+    <Dialog title="이름이 뭐예요?" locked={!me.name} onClose={onClose}>
+      <p>함께 쓰는 사람들에게 보이는 이름이에요.</p>
+      <form onSubmit={(e) => { e.preventDefault(); if (name.trim()) { rename(name.trim()); onClose(); } }}>
+        <input autoFocus aria-label="이름" maxLength={20} value={name} onChange={(e) => setName(e.target.value)} />
+        <button className="primary" disabled={!name.trim()}>확인</button>
+      </form>
+    </Dialog>
+  );
+}
+
+function TeamDialog({ team, reload, onClose }) {
+  const now = team.teams.find((t) => t.id === team.current);
+  const [name, setName] = useState(now.name), [code, setCode] = useState(""), [msg, setMsg] = useState(""), [copied, setCopied] = useState(false);
+  const move = (body) => api("team", body).then(() => location.reload()).catch((e) => setMsg(e.message));
+  return (
+    <Dialog title="팀" onClose={onClose}>
+      <form onSubmit={(e) => { e.preventDefault(); api("team", { rename: name.trim() }).then(reload).catch((x) => setMsg(x.message)); }}>
+        <input aria-label="팀 이름" maxLength={60} value={name} onChange={(e) => setName(e.target.value)} />
+        <button disabled={!name.trim() || name.trim() === now.name}>이름 바꾸기</button>
+      </form>
+      <h2>초대하기</h2>
+      <p>이 코드를 받은 사람은 이 팀의 모든 회의를 보고 고칠 수 있어요. 비밀번호처럼 다뤄 주세요.</p>
+      <div className="code"><code>{team.invite}</code>
+        <button className="primary" onClick={() => navigator.clipboard.writeText(team.invite).then(() => setCopied(true), () => setMsg("복사하지 못했어요. 코드를 직접 선택해 복사해 주세요."))}>{copied ? "복사됨" : "복사"}</button></div>
+      <h2>다른 팀에 참여하기</h2>
+      <form onSubmit={(e) => { e.preventDefault(); move({ code }); }}>
+        <input aria-label="초대 코드" placeholder="MN1-…" value={code} onChange={(e) => setCode(e.target.value)} />
+        <button className="primary" disabled={!code.trim()}>참여</button>
+      </form>
+      <p>지금 팀의 회의는 그대로 남고, 새 팀에 섞이지 않아요.</p>
+      {team.teams.length > 1 && <><h2>팀 바꾸기</h2>{team.teams.filter((t) => t !== now).map((t) => <button key={t.id} className="row" onClick={() => move({ id: t.id })}><RiTeamLine />{t.name}</button>)}</>}
+      {msg && <p className="warn" role="alert">{msg}</p>}
+    </Dialog>
+  );
+}
+
+function AIDialog({ onClose }) {
+  const [res, setRes] = useState(null), [busy, setBusy] = useState(false);
+  const go = () => { setBusy(true); api("connect-ai", {}).then((r) => setRes(r.results), (e) => setRes([{ app: "AI", ok: false, error: e.message }])).finally(() => setBusy(false)); };
+  return (
+    <Dialog title="AI 연결" onClose={onClose}>
+      <p>이 PC에 깔린 클로드와 ChatGPT 앱이 회의록을 읽고 정리할 수 있게 해요. 두 앱의 설정 파일에 이 앱을 추가하고, 원래 설정은 백업해 둬요.</p>
+      <p>정리를 부탁하면 그 회의의 글이 해당 AI 서비스로 전송돼요.</p>
+      {res ? res.length ? <ul>{res.map((r) => <li key={r.app}>{r.app}: {r.ok ? "연결했어요" : `못 했어요 (${r.error})`}</li>)}</ul> : <p className="warn">클로드나 ChatGPT 데스크탑 앱을 찾지 못했어요.</p> : null}
+      {res?.some((r) => r.ok) ? <p><b>클로드/ChatGPT를 완전히 껐다 켠 뒤</b> “회의록 정리해줘”라고 말해 보세요.</p>
+        : <button className="primary" disabled={busy} onClick={go}>{busy ? "연결하는 중" : "연결하기"}</button>}
+    </Dialog>
+  );
+}
+
+createRoot(document.getElementById("root")).render(<App />);
