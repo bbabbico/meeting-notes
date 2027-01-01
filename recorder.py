@@ -1,5 +1,5 @@
-"""받아쓰기. 받은 소리를 말이 끊기는 곳에서 잘라 Whisper에 넣는다. 소리는 이 PC나 팀원의 것일 수 있다."""
-import logging, os, queue, sys, threading, types
+"""받아쓰기. 받은 소리를 말이 끊기는 곳에서 잘라 모델에 넣는다. 소리는 이 PC나 팀원의 것일 수 있다."""
+import ctypes, json, logging, os, queue, sys, threading, types
 from pathlib import Path
 
 import numpy as np
@@ -11,18 +11,16 @@ from capture import SR
 sys.modules.setdefault("av", types.ModuleType("av"))
 
 log = logging.getLogger("recorder")
-# Whisper는 몇 초짜리든 30초 분량의 계산을 한다. 그래서 너무 잘게 자르면 느린 PC가 못 따라간다.
-# 느린 PC에서 밀리면 MIN_SEC을 올리거나 WHISPER_MODEL=small 로.
-MIN_SEC, MAX_SEC = 7, 16
 GAP = int(.2 * SR)
 MODEL = os.environ.get("WHISPER_MODEL", "turbo")
 REPOS = {"turbo": ("dropbox-dash/faster-whisper-large-v3-turbo", "0a363e9161cbc7ed1431c9597a8ceaf0c4f78fcf", 1547 * 2**20),
          "small": ("Systran/faster-whisper-small", "main", 464 * 2**20)}
 
 
-def find_cut(speech: list[dict], n: int, final: bool) -> tuple[int, bool]:
-    """(여기까지 잘라라, 말소리가 들어 있나). 0이면 더 기다린다."""
-    limit = MAX_SEC * SR
+def find_cut(speech: list[dict], n: int, final: bool, min_sec=7, max_sec=16, pause=1.5) -> tuple[int, bool]:
+    """(여기까지 잘라라, 말소리가 들어 있나). 0이면 더 기다린다.
+    min_sec만큼 모였으면 짧은 숨에서도, 덜 모였으면 pause초 이상 쉴 때 자른다."""
+    limit = max_sec * SR
     if not speech:
         return (n if final else max(0, n - SR)), False  # 말이 막 시작됐을 수 있으니 1초는 남긴다
     if final and n <= limit:
@@ -30,7 +28,7 @@ def find_cut(speech: list[dict], n: int, final: bool) -> tuple[int, bool]:
     ends = [s["end"] for s in speech]
     starts = [s["start"] for s in speech[1:]] + [n]
     pauses = [(e + min(s - e, GAP), s - e) for e, s in zip(ends, starts) if s - e >= GAP and e <= limit]
-    good = [cut for cut, gap in pauses if cut - speech[0]["start"] >= MIN_SEC * SR or gap >= 1.5 * SR]
+    good = [cut for cut, gap in pauses if cut - speech[0]["start"] >= min_sec * SR or gap >= pause * SR]
     if good:
         return good[-1], True
     if n > limit:
@@ -67,7 +65,57 @@ def remove_echo(mic, pc):
     return out
 
 
-class Model:
+class Tiny:
+    """TinyASR(36MB, 한국어 전용). 앱에 들어 있다. 말 길이만큼만 계산하므로 문장마다 바로 처리한다.
+
+    라이브러리의 실시간 모드는 말하는 동안 계속 다시 계산해 CPU를 20배쯤 더 쓰므로, 잘라서 file 모드에 넣는다.
+    """
+    cut = dict(min_sec=5, max_sec=20, pause=.7)
+
+    def __init__(self, folder: Path):
+        self.folder, self.model, self.lock = folder, None, threading.Lock()
+
+    def load(self):
+        with self.lock:
+            if self.model is None:
+                L, c, p, n = ctypes.CDLL(str(self.folder / "tinyasr.dll")), ctypes.c_char_p, ctypes.c_void_p, ctypes.c_size_t
+                for name, res, *args in [("load", p, c, n, c, n, c, n), ("set_threads", None, p, ctypes.c_uint32),
+                                         ("file_new", p, p, c, ctypes.c_uint32, c, n), ("file_push", None, p, p, n),
+                                         ("file_finish", None, p), ("file_next", c, p), ("file_free", None, p)]:
+                    f = getattr(L, "tinyasr_" + name)
+                    f.restype, f.argtypes = res, args
+                # 파일 경로로 열면 한글 경로에서 실패할 수 있어 메모리로 넘긴다
+                asr, vad = ((self.folder / f).read_bytes() for f in ("ko.tzf", "silero_vad.onnx"))
+                err = ctypes.create_string_buffer(512)
+                model = L.tinyasr_load(asr, len(asr), vad, len(vad), err, 512)
+                if not model:
+                    raise RuntimeError("TinyASR을 열 수 없어요: " + err.value.decode("utf-8", "replace"))
+                L.tinyasr_set_threads(model, min(4, max(1, (os.cpu_count() or 4) // 2)))
+                self.lib, self.model = L, model
+        return self
+
+    def text(self, audio) -> str:
+        audio, err, out = np.ascontiguousarray(audio, np.float32), ctypes.create_string_buffer(512), ""
+        with self.lock:
+            f = self.lib.tinyasr_file_new(self.model, b"ko", 0, err, 512)
+            if not f:
+                raise RuntimeError(err.value.decode("utf-8", "replace"))
+            try:
+                self.lib.tinyasr_file_push(f, audio.ctypes.data, len(audio))
+                self.lib.tinyasr_file_finish(f)
+                while (words := self.lib.tinyasr_file_next(f)) is not None:
+                    for w in json.loads(words):
+                        out += ("" if w.get("join") or not out else " ") + w["text"]
+            finally:
+                self.lib.tinyasr_file_free(f)
+        return out.strip()
+
+
+class Whisper:
+    """Whisper large-v3-turbo(1.5GB). 골라서 설치한다.
+    몇 초짜리든 30초 분량을 계산하므로 너무 잘게 자르면 느린 PC가 못 따라간다."""
+    cut = dict(min_sec=7, max_sec=16, pause=1.5)
+
     def __init__(self, models_dir: Path):
         self.path, self.whisper, self.lock = models_dir / MODEL, None, threading.Lock()
 
@@ -76,7 +124,11 @@ class Model:
             if self.whisper is None:
                 from faster_whisper import WhisperModel
                 self.whisper = WhisperModel(str(self.path), device="cpu", compute_type="int8", cpu_threads=max(1, (os.cpu_count() or 4) // 2))
-        return self.whisper
+        return self
+
+    def text(self, audio) -> str:
+        segs, _ = self.whisper.transcribe(audio, language="ko", beam_size=1, condition_on_previous_text=False)
+        return " ".join(s.text.strip() for s in segs if not (s.no_speech_prob > .6 and s.avg_logprob < -.8)).strip()
 
     def download(self, on_percent):
         """모델을 옆 폴더에 다 받은 뒤 이름을 바꾼다. 중간에 끊겨도 반쪽짜리를 쓰지 않게."""
@@ -103,9 +155,9 @@ class Model:
 
 
 class Transcriber(threading.Thread):
-    """회의 하나를 받아쓴다. emit("text", track, start, text) / ("ack", track, upto) / ("done",) / ("error", 이유)"""
+    """회의 하나를 받아쓴다. emit("text", track, start, 말시작, 말끝, 크기, text) / ("ack", track, upto) / ("done",) / ("error", 이유)"""
 
-    def __init__(self, model: Model, offsets: dict[str, int], emit):
+    def __init__(self, model, offsets: dict[str, int], emit):
         super().__init__(daemon=True)
         self.model, self.emit, self.q, self.cancelled = model, emit, queue.Queue(), False
         self.at = dict(offsets)
@@ -151,14 +203,14 @@ class Transcriber(threading.Thread):
         buf = self.buf[t]
         if not len(buf) or len(buf) < SR and not self.final:
             return None
-        window = buf[:(MAX_SEC + 3) * SR]  # 밀려 있어도 한 번에 한 조각만 본다
+        window = buf[:(self.model.cut["max_sec"] + 3) * SR]  # 밀려 있어도 한 번에 한 조각만 본다
         speech = get_speech_timestamps(window, vad)
-        cut, spoken = find_cut(speech, len(window), self.final and len(window) == len(buf))
+        cut, spoken = find_cut(speech, len(window), self.final and len(window) == len(buf), **self.model.cut)
         if not cut or t == "mic" and "pc" in self.at and not self.final and self.pc_at + len(self.pc) < self.at[t] + cut:
             return None  # 아직이거나, 비교할 PC 소리가 덜 왔다
         return self.at[t], t, cut, [s for s in speech if s["start"] < cut] if spoken else []
 
-    def _loop(self, whisper):
+    def _loop(self, model):
         from faster_whisper.vad import VadOptions
         vad, busy = VadOptions(min_silence_duration_ms=200, speech_pad_ms=60), False
         while not self.cancelled:
@@ -180,10 +232,10 @@ class Transcriber(threading.Thread):
                 left = sum(int((audio[s["start"]:min(s["end"], cut)] != 0).sum()) for s in speech)
                 speech = speech if left > .4 * SR else []
             if speech:
-                segs, _ = whisper.transcribe(audio, language="ko", beam_size=1, condition_on_previous_text=False)
-                text = " ".join(s.text.strip() for s in segs if not (s.no_speech_prob > .6 and s.avg_logprob < -.8)).strip()
+                text = model.text(audio)
                 if text and not self.cancelled:
-                    self.emit("text", t, start, text)
+                    loud = np.concatenate([audio[s["start"]:s["end"]] for s in speech])
+                    self.emit("text", t, start, start + speech[0]["start"], start + min(cut, speech[-1]["end"]), float(np.sqrt((loud ** 2).mean())), text)
             self.buf[t], self.at[t] = self.buf[t][cut:], start + cut
             self.emit("ack", t, start + cut)
 

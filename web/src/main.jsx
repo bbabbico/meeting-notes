@@ -16,7 +16,7 @@ const dark = matchMedia("(prefers-color-scheme: dark)");
 function doing(p, all, page) {
   const where = p.page && p.page !== page && all[p.page] ? `${titleOf(all[p.page])}에서 ` : "";
   if (p.act === "typing") return where + (p.where ? `‘${p.where}’ 쓰는 중` : "글 쓰는 중");
-  if (p.pc?.work && p.pc.work !== p.rec) return `${titleOf(all[p.pc.work])} 받아쓰기 돌리는 중`;
+  if (p.host?.work && p.host.work !== p.rec) return `${titleOf(all[p.host.work])} 받아쓰기 돌리는 중`;
   if (p.rec) return (all[p.rec] && p.rec !== page ? `${titleOf(all[p.rec])} ` : "") + "받아쓰는 중";
   if (p.act === "idle") return "자리 비움";
   return p.page ? (where ? where.replace("에서 ", " ") : "이 문서 ") + "보는 중" : "둘러보는 중";
@@ -48,7 +48,7 @@ function App() {
 
   // 내가 뭘 하는지 다른 사람에게 알리기
   const [act, setAct] = useState({ act: "viewing" });
-  useEffect(() => { setActivity({ ...act, page: current, rec: rec?.page ?? null, ai: s.ai ?? null }); }, [act, current, rec?.page, JSON.stringify(s.ai)]);
+  useEffect(() => { setActivity({ ...act, page: current, rec: rec?.page ?? null, engine: rec ? engineName(rec, people) : null, pc: !!rec?.pc, ai: s.ai ?? null }); }, [act, current, rec?.page, rec?.engine, rec?.worker, JSON.stringify(s.ai)]);
   useEffect(() => { if (s.node) setPC({ node: s.node, model: s.model?.state, percent: s.model?.percent ?? null, work: s.work?.page ?? null }); },
     [s.node, s.model?.state, s.model?.percent, s.work?.page]);
   useEffect(() => {
@@ -139,7 +139,7 @@ function App() {
       </main>
 
       {dialog === "name" && <NameDialog onClose={() => setDialog(null)} />}
-      {dialog === "team" && team && <TeamDialog team={team} reload={loadTeam} onClose={() => setDialog(null)} />}
+      {dialog === "team" && team && <TeamDialog team={team} net={s.net} routes={s.routes ?? {}} people={people} reload={loadTeam} onClose={() => setDialog(null)} />}
       {dialog === "ai" && <AIDialog onClose={() => setDialog(null)} />}
       {error && <div className="toast" role="alert">{error}<button className="icon show" aria-label="닫기" onClick={() => setError(null)}><RiCloseLine /></button></div>}
     </div>
@@ -191,90 +191,97 @@ function Opened({ id, p, update, open, onType, panel, people, rec, local, run, o
   );
 }
 
-const MODES = { call: ["화상회의", "내 마이크와, 이 PC에서 나는 상대방 소리를 함께 들어요."], room: ["같은 방", "이 PC의 마이크로 모두의 말을 들어요."] };
-
-/** 이 사람 PC로 모델을 돌릴 수 있나. 안 되면 이유 */
-function blocked(p, id) {
-  if (!p.pc) return "앱 업데이트 필요";
-  if (p.pc.model === "downloading") return `모델 받는 중 ${p.pc.percent ?? 0}%`;
-  if (p.pc.model !== "ready") return "모델 없음";
-  if (p.pc.work && p.pc.work !== id) return "다른 회의 받아쓰는 중";
+const ENGINES = { tiny: "TinyASR", whisper: "Whisper" };
+function engineName(rec, people) {
+  const on = people.find((p) => p.host?.node === rec.worker);
+  return ENGINES[rec.engine] + (on && !on.me ? ` (${on.name} PC)` : "");
 }
 
-function Workers({ id, people, local, value, onPick, run }) {
-  const model = local.model;
+/** 고를 수 있는 모델. 기본은 내 PC의 TinyASR */
+function Models({ id, people, local, value, onPick, run }) {
+  const state = local.model, whisper = (node) => `whisper@${node}`;
+  const others = people.filter((p) => !p.me && p.host?.model === "ready");
+  const row = (key, name, note, off) => (
+    <label key={key} className={off ? "off" : ""}>
+      <input type="radio" name="model" disabled={off} checked={value === key} onChange={() => onPick(key)} /><b>{name}</b><small>{note}</small>
+    </label>
+  );
   return (
-    <fieldset className="workers">
-      <legend>모델을 돌릴 PC</legend>
-      {people.map((p) => {
-        const why = blocked(p, id);
-        return (
-          <div key={p.id}>
-            <label className={why ? "off" : ""}>
-              <input type="radio" name="worker" disabled={!!why} checked={!why && p.pc.node === value} onChange={() => onPick(p.pc.node)} />
-              <Avatar p={p} /><b>{p.name}{p.me && " (나)"}</b><small>{why ?? "모델 있음"}</small>
-            </label>
-            {p.me && model?.state === "missing" && <button className="get" onClick={() => run(api("model", {}))}>모델 받기 (1.5GB)</button>}
-            {p.me && model?.state === "downloading" && <progress aria-label="모델 받는 중" max="100" value={model.percent} />}
-            {p.me && model?.error && <p className="warn" role="alert">{model.error}</p>}
-          </div>
-        );
+    <fieldset className="models">
+      <legend>받아쓰기 모델</legend>
+      {row(`tiny@${local.node}`, "TinyASR", "빠르고 가벼움")}
+      {row(whisper(local.node), "Whisper", state?.state === "ready" ? "크고 느림" : state?.state === "downloading" ? `받는 중 ${state.percent}%` : "설치 안 됨", state?.state !== "ready")}
+      {state?.state === "missing" && <button className="get" onClick={() => run(api("model", {}))}>Whisper 설치 (1.5GB)</button>}
+      {state?.state === "downloading" && <progress aria-label="Whisper 받는 중" max="100" value={state.percent} />}
+      {state?.error && <p className="warn" role="alert">{state.error}</p>}
+      {others.map((p) => { // 한 PC는 한 번에 한 사람 것만 돌린다
+        const key = whisper(p.host.node), busy = !!p.host.work && value !== key;
+        return row(key, `Whisper · ${p.name} PC`, busy ? "사용 중" : "대신 돌려 줌", busy);
       })}
     </fieldset>
   );
 }
 
+/** 같은 사람이 이어서 한 말은 한 문단으로 */
+function paragraphs(lines) {
+  const out = [];
+  for (const l of lines) {
+    const p = out.at(-1);
+    if (p && p.who === (l.who ?? "") && l.at - p.end < 3000 && p.text.length < 300) { p.text += " " + l.text; p.end = l.end; }
+    else out.push({ key: l.k ?? l.at, who: l.who ?? "", at: l.at, end: l.end ?? l.at, text: l.text });
+  }
+  return out;
+}
+
 function Transcript({ id, room, rec, local, people, run, onAI }) {
-  const raw = useY(room.doc.getArray("transcript"));
-  const lines = [...new Map(raw.map((l, i) => [l.k ?? i, l])).values()];
+  const raw = useY(room.doc.getArray("transcript")), hidden = useY(room.doc.getMap("hidden"));
+  const lines = paragraphs([...new Map(raw.map((l, i) => [l.k ?? i, l])).values()].filter((l) => !hidden[l.k]).sort((a, b) => a.at - b.at));
   const box = useRef(null), stick = useRef(true);
-  const [mode, setMode] = useState(localStorage.getItem("mode") || "call");
-  const [picked, setPicked] = useState(localStorage.getItem("worker")), [changing, setChanging] = useState(false);
+  const [picked, setPicked] = useState(localStorage.getItem("model")), [pc, setPC] = useState(localStorage.getItem("pc") === "1");
+  const [changing, setChanging] = useState(false);
   const mine = rec?.page === id ? rec : null;
-  const other = people.find((p) => !p.me && p.rec === id);
-  const able = people.filter((p) => !blocked(p, id));
-  const worker = (able.find((p) => p.pc.node === (mine?.worker ?? picked)) ?? able[0])?.pc.node; // 내가 맨 앞이라 기본은 내 PC
-  const runner = people.find((p) => p.pc?.node === mine?.worker);
-  useEffect(() => { if (stick.current) box.current.scrollTop = box.current.scrollHeight; }, [lines.length]);
+  const here = people.filter((p) => p.page === id || p.rec === id), others = here.filter((p) => !p.me && p.rec === id);
+  const usable = ["tiny", ...(local.model?.state === "ready" ? ["whisper"] : [])].map((e) => `${e}@${local.node}`)
+    .concat(people.filter((p) => !p.me && p.host?.model === "ready").map((p) => `whisper@${p.host.node}`));
+  const value = mine ? `${mine.engine}@${mine.worker}` : usable.includes(picked) ? picked : usable[0];
+  const split = (v) => { const [engine, worker] = v.split("@"); return { engine, worker }; };
+  useEffect(() => { if (stick.current) box.current.scrollTop = box.current.scrollHeight; }, [raw.length]);
   const time = (t) => new Date(t).toLocaleTimeString("ko", { hour: "2-digit", minute: "2-digit", hour12: false });
-  const pick = (node) => {
-    setPicked(node); localStorage.setItem("worker", node);
-    if (mine) run(api("worker", { worker: node }).then(() => setChanging(false)));
+  const pick = (v) => {
+    setPicked(v); localStorage.setItem("model", v);
+    if (mine) run(api("worker", split(v)).then(() => setChanging(false)));
   };
-  const choices = <Workers {...{ id, people, local, run }} value={worker} onPick={pick} />;
+  const models = <Models {...{ id, people, local, run, value }} onPick={pick} />;
+  const outside = others.find((p) => p.pc);
   return (
     <aside className="panel" aria-label="받아쓰기">
-      {mine ? (
-        <div className="setup">
+      <div className="setup">
+        {mine ? (<>
           <div className="control">
-            {mine.state === "recording" ? <button className="stop" onClick={() => run(api("record", { on: false }))}><RiStopFill />멈추기</button> : null}
+            {mine.state === "recording" && <button className="stop" onClick={() => run(api("record", { on: false }))}><RiStopFill />{others.length ? "나가기" : "멈추기"}</button>}
             <span role="status">{mine.state === "recording" ? <><i className="dot" />듣고 있어요</> : "마지막 말을 적는 중"}</span>
           </div>
           {mine.warning && <p className="warn" role="alert">{mine.warning}</p>}
-          <p className="hint">{runner ? (runner.me ? "내 PC" : `${runner.name} 님 PC`) : "연결 끊긴 PC"}에서 모델을 돌려요. <button className="link" onClick={() => setChanging(!changing)}>{changing ? "닫기" : "바꾸기"}</button></p>
-          {changing && choices}
-        </div>
-      ) : other ? (
-        <p className="setup hint" role="status">{other.name} 님이 받아쓰는 중이에요.</p>
-      ) : rec ? (
-        <p className="setup hint" role="status">이 PC는 다른 회의를 받아쓰는 중이에요.</p>
-      ) : (
-        <div className="setup">
-          <div className="modes" role="radiogroup" aria-label="회의 형태">
-            {Object.entries(MODES).map(([k, [label]]) => (
-              <button key={k} role="radio" aria-checked={mode === k} onClick={() => { setMode(k); localStorage.setItem("mode", k); }}>{label}</button>
-            ))}
-          </div>
-          <p className="hint">{MODES[mode][1]}</p>
-          {choices}
-          <button className="primary" disabled={!worker} onClick={() => run(api("record", { page: id, on: true, mode, name: me.name, worker }))}><RiMicLine />받아쓰기 시작</button>
-          {!worker && <p className="hint">모델이 있는 PC가 한 대는 있어야 시작할 수 있어요.</p>}
-        </div>
-      )}
+          <p className="hint">{engineName(mine, people)}로 적고 있어요. <button className="link" onClick={() => setChanging(!changing)}>{changing ? "닫기" : "바꾸기"}</button></p>
+          {changing && models}
+        </>) : rec ? <p className="hint" role="status">이 PC는 다른 회의를 받아쓰는 중이에요.</p> : (<>
+          {others.length > 0 && <p role="status"><b>회의가 진행 중이에요.</b> <span className="hint">참여하면 내가 한 말이 내 이름으로 적혀요.</span></p>}
+          {models}
+          <label className="check"><input type="checkbox" checked={pc} disabled={!!outside} onChange={(e) => { setPC(e.target.checked); localStorage.setItem("pc", e.target.checked ? "1" : "0"); }} />
+            <span>외부 사람 말도 적기<small>{outside ? `${outside.name} 님이 이미 듣고 있어요.` : "앱을 안 쓰는 화상회의 상대의 말을 이 PC의 소리로 들어요. 한 명만 켜면 돼요."}</small></span></label>
+          <button className="primary" onClick={() => run(api("record", { page: id, on: true, name: me.name, pc: pc && !outside, ...split(value) }))}><RiMicLine />{others.length ? "참여하기" : "받아쓰기 시작"}</button>
+        </>)}
+        {(mine || others.length > 0) && here.length > 1 && (
+          <ul className="members" aria-label="회의 참여자">
+            {here.map((p) => <li key={p.id}><Avatar p={p} size={20} /><b>{p.name}{p.me && " (나)"}</b><small>{p.rec === id ? p.engine : "아직 참여 안 함"}</small></li>)}
+          </ul>
+        )}
+      </div>
       <div className="lines" ref={box} onScroll={(e) => { const b = e.currentTarget; stick.current = b.scrollHeight - b.scrollTop - b.clientHeight < 40; }}>
-        {lines.length ? lines.map((l, i) => <p key={l.k ?? i}><time>{l.who && <b className={l.who === "상대방" ? "them" : ""}>{l.who}</b>}{time(l.at)}</time>{l.text}</p>)
-          : <p className="hint">{mine ? "첫 문장은 말을 시작하고 15초쯤 뒤에 떠요."
-            : `들은 말이 여기에 적혀요. 소리는 모델을 돌리는 PC로만 가고 저장되지 않아요.${mode === "call" ? " 상대방에게 받아쓴다고 미리 알려 주세요." : ""}`}</p>}
+        {lines.length ? lines.map((l) => {
+          const who = people.find((p) => p.name === l.who);
+          return <p key={l.key}><time>{l.who && <b style={{ color: who?.color ?? (l.who === "외부" ? "var(--blue)" : undefined) }}>{l.who}</b>}{time(l.at)}</time>{l.text}</p>;
+        }) : <p className="hint">{mine ? "말을 하면 한 문장이 끝날 때마다 여기에 떠요." : "누가 언제 무슨 말을 했는지 여기에 적혀요. 각자 자기 PC에서 참여하면 이름이 붙어요. 소리는 저장되지 않아요."}{pc && !mine && " 외부 사람에게는 받아쓴다고 미리 알려 주세요."}</p>}
       </div>
       {lines.length > 0 && <p className="tip">클로드나 ChatGPT에 <b>“회의록 정리해줘”</b>라고 하면 왼쪽 문서에 정리돼요. <button onClick={onAI}>AI 연결하기</button></p>}
     </aside>
@@ -304,7 +311,27 @@ function NameDialog({ onClose }) {
   );
 }
 
-function TeamDialog({ team, reload, onClose }) {
+const ROUTES = { lan: "같은 네트워크", direct: "인터넷, 직접 연결", relay: "인터넷, 중계 서버 경유" };
+const PLACES = { aps1: "싱가포르", usw1: "미국 서부", use1: "미국 동부", euc1: "유럽 중부" };
+function relayName(url) {
+  const host = new URL(url).hostname.replace(/\.$/, "");
+  return host.endsWith(".n0.iroh.link") ? `${PLACES[host.split("-")[0]] ?? "위치 모름"} 공용 서버 (${host}, 운영: n0)` : host;
+}
+
+function Connection({ net, routes, people, move }) {
+  return (<>
+    <h2>연결</h2>
+    <ul className="members plain">
+      {Object.entries(routes).map(([node, route]) => <li key={node}><b>{people.find((p) => p.host?.node === node)?.name ?? "다른 앱"}</b><small>{ROUTES[route]}</small></li>)}
+    </ul>
+    {!Object.keys(routes).length && <p>지금 연결된 팀원이 없어요.</p>}
+    <label className="check"><input type="checkbox" checked={!!net?.on} onChange={(e) => move({ internet: e.target.checked })} />
+      <span>다른 네트워크의 팀원과도 연결하기<small>서로를 찾을 때 중계 서버를 써요. 대부분은 그다음부터 두 PC가 직접 주고받아요. 중계 서버는 내용을 못 읽지만 이 PC의 IP 주소는 알 수 있어요.</small></span></label>
+    {net?.on && <p>중계 서버: {net.relay ? relayName(net.relay) : "연결하는 중"}</p>}
+  </>);
+}
+
+function TeamDialog({ team, net, routes, people, reload, onClose }) {
   const now = team.teams.find((t) => t.id === team.current);
   const [name, setName] = useState(now.name), [code, setCode] = useState(""), [msg, setMsg] = useState(""), [copied, setCopied] = useState(false);
   const move = (body) => api("team", body).then(() => location.reload()).catch((e) => setMsg(e.message));
@@ -318,6 +345,7 @@ function TeamDialog({ team, reload, onClose }) {
       <p>이 코드를 받은 사람은 이 팀의 모든 회의를 보고 고칠 수 있어요. 비밀번호처럼 다뤄 주세요.</p>
       <div className="code"><code>{team.invite}</code>
         <button className="primary" onClick={() => navigator.clipboard.writeText(team.invite).then(() => setCopied(true), () => setMsg("복사하지 못했어요. 코드를 직접 선택해 복사해 주세요."))}>{copied ? "복사됨" : "복사"}</button></div>
+      <Connection {...{ net, routes, people, move }} />
       <h2>다른 팀에 참여하기</h2>
       <form onSubmit={(e) => { e.preventDefault(); move({ code }); }}>
         <input aria-label="초대 코드" placeholder="MN1-…" value={code} onChange={(e) => setCode(e.target.value)} />

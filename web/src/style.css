@@ -68,23 +68,25 @@ main { flex: 1; min-width: 0; display: flex; flex-direction: column; }
 .setup .control { padding: 0; }
 .panel .setup .warn { padding: 0; }
 .setup > .primary { justify-content: center; }
-.modes { display: grid; grid-template-columns: 1fr 1fr; gap: 2px; padding: 2px; border-radius: 8px; background: var(--hover); }
-.modes button { height: 28px; justify-content: center; color: var(--soft); font-weight: 500; }
-.modes [aria-checked="true"] { background: var(--pop); color: var(--ink); box-shadow: 0 0 0 1px var(--line); }
-.workers { border: 0; padding: 0; margin: 0; display: grid; gap: 2px; min-width: 0; }
-.workers legend { padding: 0 0 4px; font-size: 12px; font-weight: 500; color: var(--soft); }
-.workers label { display: flex; align-items: center; gap: 8px; padding: 5px 6px; margin: 0 -6px; border-radius: 6px; cursor: pointer; }
-.workers label:hover:not(.off) { background: var(--hover); }
-.workers label.off { cursor: default; }
-.workers label.off .avatar { opacity: .45; }
-.workers input { margin: 0; accent-color: var(--blue); }
-.workers b { flex: 1; min-width: 0; font-weight: 500; }
-.workers small { font-size: 12px; color: var(--soft); flex: none; }
-.workers progress { display: block; width: 100%; height: 6px; margin: 4px 0 6px; accent-color: var(--blue); }
-.workers .get { border: 1px solid var(--line); height: 28px; padding: 0 10px; margin: 2px 0 6px 20px; }
+.models { border: 0; padding: 0; margin: 0; display: grid; gap: 2px; min-width: 0; }
+.models legend { padding: 0 0 4px; font-size: 12px; font-weight: 500; color: var(--soft); }
+.models label { display: flex; align-items: center; gap: 8px; min-height: 30px; padding: 3px 6px; margin: 0 -6px; border-radius: 6px; cursor: pointer; }
+.models label:hover:not(.off) { background: var(--hover); }
+.models label.off { cursor: default; color: var(--soft); }
+.models input, .check input { margin: 0; accent-color: var(--blue); flex: none; }
+.models b { flex: 1; min-width: 0; font-weight: 500; }
+.models small { font-size: 12px; color: var(--soft); flex: none; }
+.models progress { display: block; width: 100%; height: 6px; margin: 4px 0 6px; accent-color: var(--blue); }
+.models .get { justify-self: start; border: 1px solid var(--line); height: 28px; padding: 0 10px; margin: 2px 0 6px 21px; }
+.check { display: flex; align-items: flex-start; gap: 8px; cursor: pointer; font-weight: 500; }
+.check input { margin-top: 4px; }
+.check small { display: block; font-size: 12px; font-weight: 400; color: var(--soft); }
+.members { list-style: none; margin: 0; padding: 10px 0 0; border-top: 1px solid var(--line); display: grid; gap: 6px; }
+.members li { display: flex; align-items: center; gap: 8px; }
+.members.plain { border: 0; padding: 0; }
+.members b { flex: 1; font-weight: 500; } .members small { font-size: 12px; color: var(--soft); }
 .link { text-decoration: underline; text-underline-offset: 3px; padding: 0 2px; }
 .lines time b { color: var(--ink); font-weight: 600; margin-right: 6px; }
-.lines time b.them { color: var(--blue); }
 .primary, .stop { height: 32px; padding: 0 12px; font-weight: 500; }
 .primary { background: var(--blue); color: #fff; }
 .primary:hover:not(:disabled) { background: #1a73cb; }
@@ -109,7 +111,7 @@ dialog > div { padding: 22px; display: grid; gap: 10px; }
 dialog h1 { font-size: 18px; } dialog h2 { font-size: 14px; margin-top: 14px; } dialog p, dialog li { color: var(--soft); }
 dialog ul { margin: 0; padding-left: 18px; } dialog .warn { color: var(--red); }
 dialog form, .code { display: flex; gap: 8px; }
-dialog input { flex: 1; min-width: 0; height: 32px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+dialog input:not([type="checkbox"]) { flex: 1; min-width: 0; height: 32px; padding: 0 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
 dialog form button:not(.primary) { border: 1px solid var(--line); padding: 0 10px; }
 dialog .primary { justify-self: start; }
 .code code { flex: 1; min-width: 0; max-height: 62px; overflow-y: auto; font-size: 12px; padding: 6px 10px; border-radius: 6px; background: var(--hover); word-break: break-all; user-select: all; }

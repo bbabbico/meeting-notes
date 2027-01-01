@@ -23,6 +23,9 @@ for path, p in sorted(json.loads((root / "web/package-lock.json").read_text("utf
         name = path.split("node_modules/")[-1]
         add(name, p["version"], p.get("license"), f"https://www.npmjs.com/package/{name}/v/{p['version']}",
             [f for f in (root / "web" / path).iterdir() if is_license.match(f.name)])
+add("TinyASR (library and Korean model)", "caecfc0", "Apache-2.0", "https://github.com/dkaraush/tinyasr\n모델은 주로 YODAS v3(ESPnet, CC BY 3.0, https://huggingface.co/datasets/espnet/yodas3)로 학습되었다.",
+    [root / "engines/tiny/LICENSE"])
+add("Silero VAD", "", "MIT", "https://github.com/snakers4/silero-vad", [])
 base = Path(sys.base_prefix) / "LICENSE.txt"
 add("Python", sys.version.split()[0], "PSF-2.0", "https://www.python.org/", [base])
 (root / "release").mkdir(exist_ok=True)

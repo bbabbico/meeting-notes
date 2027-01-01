@@ -153,8 +153,8 @@ def my_addresses() -> list[str]:
     return [a for a in dict.fromkeys(out) if not a.startswith(("127.", "169.254."))]
 
 
-def make_invite(key, name, addrs, port) -> str:
-    raw = json.dumps({"k": key, "n": name, "a": addrs, "p": port}, ensure_ascii=False, separators=(",", ":")).encode()
+def make_invite(key, name, addrs, port, net_id=None) -> str:
+    raw = json.dumps({"k": key, "n": name, "a": addrs, "p": port, **({"i": net_id} if net_id else {})}, ensure_ascii=False, separators=(",", ":")).encode()
     return "MN1-" + base64.urlsafe_b64encode(raw).decode().rstrip("=")
 
 
@@ -166,7 +166,8 @@ def read_invite(code: str) -> dict:
         d = json.loads(base64.urlsafe_b64decode(code[4:] + "=" * (-len(code[4:]) % 4)))
         if len(base64.urlsafe_b64decode(d["k"])) != 32:
             raise ValueError
-        return {"key": d["k"], "name": str(d["n"])[:60], "addrs": [[str(a), int(d["p"])] for a in d["a"]][:20]}
+        return {"key": d["k"], "name": str(d["n"])[:60], "addrs": [[str(a), int(d["p"])] for a in d["a"]][:20],
+                "net": str(d["i"])[:100] if d.get("i") else None}
     except Exception:
         raise ValueError("초대 코드가 잘렸거나 잘못됐어요") from None
 
@@ -175,11 +176,12 @@ class Peers:
     """같은 팀의 다른 앱을 찾아 연결하고 Hub끼리 이어 준다."""
 
     def __init__(self, hub: Hub, key: str, node: str, port: int, seeds=(), on_change=lambda n: None, on_audio=lambda node, msg: None,
-                 host="0.0.0.0", beacon=True):
+                 host="0.0.0.0", beacon=True, net=None, net_seeds=()):
         self.hub, self.node, self.port, self.host = hub, node, port, host
         self.box, self.team = AESGCM(base64.urlsafe_b64decode(key)), team_id(key)
         self.seeds, self.on_change, self.beacon = {tuple(s) for s in seeds}, on_change, beacon
         self.on_audio = on_audio
+        self.net, self.net_seeds = net, set(net_seeds)  # 인터넷 연결(net.Internet)과 초대한 앱의 id
         self.links = {}    # node id -> (ws, dialer, conn)
         self.next_try = {}  # addr -> time
         self.who = {}       # addr -> node id (한 앱이 주소를 여러 개 가질 수 있다)
@@ -190,11 +192,14 @@ class Peers:
             async with serve(self._accept, self.host, self.port, max_size=MAX_FRAME) as server:
                 self.port = server.sockets[0].getsockname()[1]
                 nodes = self.hub.doc("workspace").get("nodes", type=Map)
-                me = {"addrs": my_addresses() if self.host == "0.0.0.0" else [self.host], "port": self.port}
+                me = {"addrs": my_addresses() if self.host == "0.0.0.0" else [self.host], "port": self.port, **({"net": self.net.id} if self.net else {})}
                 if nodes.get(self.node) != me:
                     nodes[self.node] = me
                 async with asyncio.TaskGroup() as tg:
                     tg.create_task(self._dial_loop(nodes))
+                    if self.net:
+                        tg.create_task(self.net.run(lambda link: self._talk(link, dialed=False)))
+                        tg.create_task(self._net_dial_loop(nodes))
                     if self.beacon:
                         tg.create_task(self._beacon_loop())
         finally:
@@ -227,6 +232,34 @@ class Peers:
                     self.tasks.add(t)
                     t.add_done_callback(self.tasks.discard)
             await asyncio.sleep(1)
+
+    async def _net_dial_loop(self, nodes):
+        """같은 네트워크에서 못 찾은 앱에 인터넷으로 건다. 잠깐 기다려 가까운 길이 먼저 잡히게 한다."""
+        await asyncio.sleep(5)
+        while True:
+            ids = {(None, i) for i in self.net_seeds} | {(node, str(n["net"])) for node, n in nodes.to_py().items() if n.get("net")}
+            now = time.monotonic()
+            for node, i in ids if self.net.ep else ():
+                if i != self.net.id and node not in self.links and self.who.get(i) not in self.links and self.next_try.get(i, 0) <= now:
+                    self.next_try[i] = now + 30
+                    t = asyncio.create_task(self._net_dial(i))
+                    self.tasks.add(t)
+                    t.add_done_callback(self.tasks.discard)
+            await asyncio.sleep(2)
+
+    async def _net_dial(self, i):
+        try:
+            link = await self.net.dial(i)
+        except Exception as e:  # 상대가 꺼져 있음
+            return log.info("인터넷 연결 실패 %s: %r", i[:8], e)
+        try:
+            await self._talk(link, dialed=True, addr=i)
+        finally:
+            await link.close()
+
+    def routes(self) -> dict:
+        """node -> lan(같은 네트워크) | direct(인터넷, 직접) | relay(중계 서버 경유)"""
+        return {node: getattr(link[0], "route", "lan") for node, link in self.links.items()}
 
     async def _dial(self, addr):
         try:

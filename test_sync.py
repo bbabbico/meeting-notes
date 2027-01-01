@@ -87,7 +87,8 @@ async def main():
             await x.stop()
 
     code = make_invite(KEY, "우리 팀", ["10.0.0.2"], 47600)
-    assert read_invite(f" {code[:20]}\n{code[20:]} ") == {"key": KEY, "name": "우리 팀", "addrs": [["10.0.0.2", 47600]]}
+    assert read_invite(f" {code[:20]}\n{code[20:]} ") == {"key": KEY, "name": "우리 팀", "addrs": [["10.0.0.2", 47600]], "net": None}
+    assert read_invite(make_invite(KEY, "팀", [], 1, "abc"))["net"] == "abc"
     for junk in ("", "hello", "MN1-abc", code[:-30]):
         try:
             read_invite(junk)

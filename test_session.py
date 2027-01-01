@@ -17,10 +17,12 @@ from sync import Hub
 
 
 class FakeWhisper:
-    def transcribe(self, audio, **_):
-        import time, types
+    def load(self): return self
+
+    def text(self, audio):
+        import time
         time.sleep(.05)
-        return [types.SimpleNamespace(text=str(len(audio)), no_speech_prob=0, avg_logprob=0)], None
+        return str(len(audio))
 
 
 def ready(self, t, vad):  # 말소리 판정 대신 1초마다 자른다
@@ -36,10 +38,11 @@ class PC:
     """app.App에서 session.py가 쓰는 부분만"""
     def __init__(self, net, node, model="ready"):
         self.net, self.node, self.model = net, node, {"state": model}
-        self.model_ = type("M", (), {"load": lambda s: FakeWhisper()})()
+        self.engines = {"tiny": FakeWhisper(), "whisper": FakeWhisper()}
         self.hub, self.listen, self.work, self.state = Hub(Path(tmp) / node), None, None, {}
         net[node] = self
     def show(self, **v): self.state.update(v)
+    def listeners(self, page): return 2
     def link_to(self, node): return self.net["links"].get(frozenset((self.node, node)))
     def send_audio(self, node, msg):
         if self.link_to(node):
@@ -61,7 +64,7 @@ async def main():
     links = net["links"]
     for x in "abc":
         links[frozenset(("a", x))] = object()
-    a.listen = s = session.Listen(a, P, {"mic": "도현", "pc": "상대방"}, "b")
+    a.listen = s = session.Listen(a, P, {"mic": "도현", "pc": "외부"}, "whisper", "b")
     await until(lambda: len(b.lines()) >= 4, "b가 받아쓰기")
     assert b.state["work"] == {"page": P, "node": "a"} and not a.lines()
 
@@ -73,16 +76,16 @@ async def main():
     n = len(b.lines())
     await until(lambda: len(b.lines()) >= n + 4 and not a.state["rec"]["warning"], "이어서 받아쓰기")
 
-    s.move("c")                          # 모델이 없는 PC
-    await until(lambda: "모델이 없어요" in (a.state["rec"]["warning"] or ""), "모델 없음 안내")
+    s.move("whisper", "c")                          # 모델이 없는 PC
+    await until(lambda: "Whisper가 없어요" in (a.state["rec"]["warning"] or ""), "모델 없음 안내")
     assert b.work is None
-    s.move("a")                          # 내 PC로
+    s.move("tiny", "a")                          # 내 PC로
     await until(lambda: len(a.lines()) >= 4, "내 PC로 옮기기")
     s.stop()
     await until(lambda: s.task.done(), "끝내기")
     assert a.state["rec"] is None and a.work is None
 
-    for track, who in (("mic", "도현"), ("pc", "상대방")):
+    for track, who in (("mic", "도현"), ("pc", "외부")):
         once = {l["k"]: l for l in b.lines() + a.lines() if l["who"] == who}
         at = 0
         for start, n in sorted((int(k.split(":")[2]), int(l["text"])) for k, l in once.items()):

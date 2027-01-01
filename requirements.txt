@@ -1,5 +1,6 @@
 cryptography==51.0.1
 faster-whisper==1.2.1
+iroh==2.0.0
 mcp==2.4.1
 pycrdt==0.14.13
 pywebview==6.2.1

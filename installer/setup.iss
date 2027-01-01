@@ -1,5 +1,5 @@
 ﻿#ifndef AppVersion
-  #define AppVersion "0.2.0"
+  #define AppVersion "0.4.0"
 #endif
 [Setup]
 AppId={{7B0E5C0B-6B1F-4C57-9D52-3B7A0A3C5E21}
@@ -25,8 +25,7 @@ WizardStyle=modern
 Name: "ko"; MessagesFile: "compiler:Languages\Korean.isl"
 
 [Tasks]
-Name: "modelget"; GroupDescription: "음성 인식 모델"; Description: "받기 (1.5GB). 이 PC에서 받아쓰기를 돌릴 수 있어요. 앱을 처음 열 때 내려받아요."; Flags: exclusive; Check: ModelMissing
-Name: "modelskip"; GroupDescription: "음성 인식 모델"; Description: "받지 않기. 받아쓰기는 모델이 있는 팀원의 PC에 맡겨요. 나중에 앱에서 받을 수 있어요."; Flags: exclusive unchecked; Check: ModelMissing
+Name: "whisper"; GroupDescription: "받아쓰기 모델 (TinyASR은 기본으로 설치돼요)"; Description: "Whisper도 설치 (1.5GB). 앱을 처음 열 때 내려받아요. 나중에 앱에서 추가할 수도 있어요."; Flags: unchecked; Check: WhisperMissing
 Name: "desktop"; GroupDescription: "바로 가기"; Description: "바탕 화면에 바로 가기 만들기"
 
 [InstallDelete]
@@ -54,7 +53,7 @@ begin
   Result := GetEnv('USERPROFILE') + '\.meeting-notes';
 end;
 
-function ModelMissing: Boolean;
+function WhisperMissing: Boolean;
 begin
   Result := not FileExists(Home + '\models\turbo\model.bin');
 end;
@@ -62,7 +61,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 begin
   if CurStep = ssPostInstall then
-    if WizardIsTaskSelected('modelget') then begin
+    if WizardIsTaskSelected('whisper') then begin
       ForceDirectories(Home);
       SaveStringToFile(Home + '\want-model', '', False);
     end else

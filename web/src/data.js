@@ -55,7 +55,7 @@ export function usePeople() {
   useEffect(() => { workspace.awareness.on("change", redraw); return () => workspace.awareness.off("change", redraw); }, []);
   const seen = new Map();
   for (const s of workspace.awareness.getStates().values())
-    if (s.user?.name && s.now) seen.set(s.user.id, { ...s.user, ...s.now, pc: s.pc, me: s.user.id === me.id });
+    if (s.user?.name && s.now) seen.set(s.user.id, { ...s.user, ...s.now, host: s.pc, me: s.user.id === me.id });
   return [...seen.values()].sort((a, b) => b.me - a.me || a.name.localeCompare(b.name));
 }
 

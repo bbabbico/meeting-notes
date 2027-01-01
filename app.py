@@ -13,7 +13,9 @@ from starlette.websockets import WebSocketDisconnect
 
 import connect_ai
 import session
-from recorder import Model
+from lines import readable
+from net import Internet
+from recorder import Tiny, Whisper
 from sync import ROOM, Conn, Hub, Peers, make_invite, my_addresses, read_invite, team_id
 
 HERE = Path(__file__).parent  # 설치된 앱에서는 읽기 전용 자료 폴더
@@ -57,19 +59,22 @@ class App:
         except FileNotFoundError:
             self.cfg = {"node": secrets.token_hex(8), "teams": [self._team("내 회의록")]}
             self.cfg["current"] = self.cfg["teams"][0]["id"]
+        if "net_secret" not in self.cfg:
+            self.cfg["net_secret"] = Internet.new_secret().hex()
             write_json(self.cfg_path, self.cfg)
         self.hub = self.peers = self.peer_task = self.ai_timer = None
         models = HERE / "models" if (HERE / "models").exists() else HOME / "models"
         models.mkdir(exist_ok=True)
-        self.model_ = Model(models)
+        self.model_ = Whisper(models)
+        self.engines = {"tiny": Tiny(HERE / "engines" / "tiny"), "whisper": self.model_}
         self.listen = self.work = None  # 이 PC가 듣는 회의 / 이 PC의 모델로 받아쓰는 회의
         self.loop, self.quit = None, None
         self.model = {"state": "ready" if self.model_.path.exists() else "missing"}
 
     @staticmethod
-    def _team(name, key=None, addrs=()):
+    def _team(name, key=None, addrs=(), net=None):
         key = key or base64.urlsafe_b64encode(os.urandom(32)).decode()
-        return {"id": team_id(key), "name": name, "key": key, "seeds": list(addrs)}
+        return {"id": team_id(key), "name": name, "key": key, "seeds": list(addrs), "net": [net] if net else []}
 
     def _threadsafe(self, fn):
         return lambda *a: self.loop.call_soon_threadsafe(fn, *a)
@@ -90,11 +95,19 @@ class App:
         self.local["peers"] = 0
         self.local["model"] = self.model
         self.local["node"] = self.cfg["node"]
+        internet = self.cfg.get("internet", True) and not os.environ.get("MEETING_NOTES_NO_INTERNET")
+        net = Internet(bytes.fromhex(self.cfg["net_secret"]), self.cfg.get("relay")) if internet else None
         self.peers = Peers(self.hub, t["key"], self.cfg["node"], PEER_PORT, t["seeds"],
                            on_change=self.on_links, on_audio=lambda node, msg: session.receive(self, node, msg),
-                           beacon=not os.environ.get("MEETING_NOTES_NO_BEACON"))
+                           beacon=not os.environ.get("MEETING_NOTES_NO_BEACON"), net=net, net_seeds=t.get("net", []))
         self.peer_task = asyncio.create_task(self._run_peers(self.peers, self.hub))
-        self.keeper = asyncio.create_task(self.hub.housekeeping())
+        self.keepers = [asyncio.create_task(self.hub.housekeeping()), asyncio.create_task(self._watch_net(self.peers))]
+
+    async def _watch_net(self, peers):
+        """누구와 어떤 길로 이어졌는지, 어느 중계 서버를 쓰는지 화면에 알린다."""
+        while True:
+            self.show(routes=peers.routes(), net={"on": bool(peers.net), "relay": peers.net and peers.net.relay})
+            await asyncio.sleep(2)
 
     async def _run_peers(self, peers, hub):
         try:
@@ -107,8 +120,10 @@ class App:
         if self.work:
             self.work.close()
         if self.hub:
-            self.peer_task.cancel(); self.keeper.cancel()
-            await asyncio.gather(self.peer_task, self.keeper, return_exceptions=True)
+            tasks = [self.peer_task, *self.keepers]
+            for t in tasks:
+                t.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
             self.hub.save()
 
     # --- 받아쓰기 ---
@@ -138,6 +153,11 @@ class App:
         self.show(peers=count)
         if self.work and not self.link_to(self.work.node):
             self.work.close()  # 듣던 PC와 끊겼다. 다시 연결되면 그쪽이 이어서 보낸다
+
+    def listeners(self, page):
+        """이 회의를 지금 받아쓰고 있는 사람 수"""
+        states = self.hub.aware["workspace"].states.values()
+        return len({s["user"]["id"] for s in states if s.get("user") and (s.get("now") or {}).get("rec") == page})
 
     def link_to(self, node):
         return self if node == self.cfg["node"] else self.peers.link_to(node)
@@ -186,7 +206,8 @@ def api(fn):
 async def state(_, q):
     t = app.team
     return {"teams": [{"id": x["id"], "name": x["name"]} for x in app.cfg["teams"]], "current": t["id"],
-            "invite": make_invite(t["key"], t["name"], my_addresses(), PEER_PORT)}
+            "invite": make_invite(t["key"], t["name"], my_addresses(), PEER_PORT, app.peers.net and app.peers.net.id),
+            "internet": bool(app.peers.net)}
 
 
 @api
@@ -195,13 +216,16 @@ async def team(_, b):
         raise ValueError("받아쓰기를 먼저 멈춰 주세요")
     if b.get("code"):
         d = read_invite(b["code"])
-        t = app._team(d["name"], d["key"], d["addrs"])
+        t = app._team(d["name"], d["key"], d["addrs"], d["net"])
         old = next((x for x in app.cfg["teams"] if x["id"] == t["id"]), None)
         if old:
             old["seeds"] = [list(s) for s in {tuple(s) for s in old["seeds"] + t["seeds"]}]
+            old["net"] = list({*old.get("net", []), *t["net"]})
         else:
             app.cfg["teams"].append(t)
         target = t["id"]
+    elif "internet" in b:
+        app.cfg["internet"], target = bool(b["internet"]), app.team["id"]
     elif b.get("rename"):
         app.team["name"], target = str(b["rename"])[:60], None
     else:
@@ -223,27 +247,29 @@ async def record(_, b):
             raise ValueError("없는 회의예요")
         if app.listen and not app.listen.task.done():
             raise ValueError("이미 받아쓰는 중이에요")
-        check_worker(b["worker"])
-        names = {"mic": str(b["name"]), "pc": "상대방"} if b["mode"] == "call" else {"mic": ""}
-        app.listen = session.Listen(app, b["page"], names, b["worker"])
+        check_worker(b["engine"], b["worker"])
+        names = {"mic": str(b["name"]), **({"pc": "외부"} if b["pc"] else {})}
+        app.listen = session.Listen(app, b["page"], names, b["engine"], b["worker"])
     elif app.listen:
         app.listen.stop()
     return {"ok": True}
 
 
-def check_worker(node):
+def check_worker(engine, node):
+    if engine not in app.engines:
+        raise ValueError("없는 모델이에요")
     if node == app.cfg["node"]:
-        if app.model["state"] != "ready":
-            raise ValueError("이 PC에는 음성 인식 모델이 없어요")
+        if engine == "whisper" and app.model["state"] != "ready":
+            raise ValueError("이 PC에는 Whisper가 없어요")
     elif not app.peers.link_to(node):
         raise ValueError("그 PC와 연결되어 있지 않아요")
 
 
 @api
 async def worker(_, b):
-    check_worker(b["worker"])
+    check_worker(b["engine"], b["worker"])
     if app.listen and not app.listen.task.done():
-        app.listen.move(b["worker"])
+        app.listen.move(b["engine"], b["worker"])
     return {"ok": True}
 
 
@@ -272,8 +298,8 @@ async def ai_meeting(request, q):
     if not page:
         raise ValueError("회의를 찾을 수 없어요")
     doc = app.hub.doc(want)
-    once = {x.get("k") or i: x for i, x in enumerate(doc.get("transcript", type=Array).to_py())}  # 끊겼다 이어질 때 생긴 중복 제거
-    lines = [f"[{fmt(x['at'], '%H:%M')}] {x['who'] + ': ' if x.get('who') else ''}{x['text']}" for x in once.values()]
+    said = readable(doc.get("transcript", type=Array).to_py(), doc.get("hidden", type=Map).to_py())
+    lines = [f"[{fmt(x['at'], '%H:%M')}] {x['who'] + ': ' if x.get('who') else ''}{x['text']}" for x in said]
     rec = app.local.get("rec") or {}
     app.ai(request, want, "정리하는 중")
     return {**page, "created": fmt(page["created"]), "still_recording": rec.get("page") == want and bool(rec.get("state")),
@@ -365,9 +391,8 @@ async def main(sock, ready):
     server = uvicorn.Server(uvicorn.Config(web, log_config=None, lifespan="off", ws_max_size=64 * 2**20, timeout_graceful_shutdown=1))
     serving = asyncio.create_task(server.serve(sockets=[sock]))
     write_json(HOME / "server.json", {"port": UI_PORT, "token": app.token})
-    if app.model["state"] == "ready":
-        threading.Thread(target=lambda: suppress_all(app.model_.load), daemon=True).start()
-    elif WANT.exists():
+    threading.Thread(target=lambda: suppress_all(app.engines["tiny"].load), daemon=True).start()
+    if app.model["state"] == "missing" and WANT.exists():
         app.model_task = asyncio.create_task(app.get_model())
     ready.set()
     await app.quit.wait()
