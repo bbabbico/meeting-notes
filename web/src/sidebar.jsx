@@ -30,7 +30,7 @@ export const Avatar = ({ p, size = 22 }) => (
 const change = (ids, patch) => workspace.doc.transact(() => ids.forEach((id) => pages.set(id, { ...pages.get(id), ...patch })));
 
 /** ⋯ 단추 옆에 뜨는 메뉴. 바깥을 누르거나 Esc를 누르면 닫힌다(popover 기본 동작) */
-function Menu({ at, onClose, children }) {
+export function Menu({ at, onClose, children }) {
   const ref = useRef(null);
   useEffect(() => {
     const el = ref.current, r = at.getBoundingClientRect();
@@ -46,7 +46,7 @@ function Menu({ at, onClose, children }) {
   }, []);
   return <div ref={ref} popover="auto" role="menu" className="menu" onToggle={(e) => e.newState === "closed" && onClose()} onClick={() => ref.current?.hidePopover()}>{children}</div>;
 }
-const Item = ({ icon, children, ...rest }) => <button role="menuitem" className="row" {...rest}>{icon}<span>{children}</span></button>;
+export const Item = ({ icon, children, ...rest }) => <button role="menuitem" className="row" {...rest}>{icon}<span>{children}</span></button>;
 
 function GroupName({ id, name, done }) {
   const [text, setText] = useState(name), cancel = useRef(false);

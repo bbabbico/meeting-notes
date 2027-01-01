@@ -40,6 +40,7 @@ def list_meetings(ctx: Context) -> list[dict]:
 def get_meeting(ctx: Context, purpose: Literal["summarize", "read"], meeting_id: str = "") -> dict:
     """회의에서 받아적은 말(transcript)과 사람들이 문서에 쓴 내용(notes)을 읽는다.
     줄 앞의 이름은 말한 사람이다. "외부"는 이 앱을 안 쓰는 화상회의 상대 한 명 또는 여러 명이다. 이름이 없으면 누가 말했는지 모른다.
+    "(채팅)"은 말 대신 글로 쓴 것이다. 말과 똑같이 그 사람의 의견으로 다룬다.
     purpose: 읽고 나서 save_summary로 문서를 고칠 거면 summarize, 질문에 답하거나 참고만 할 거면 read.
     팀원 화면에 "AI가 문서를 고치는 중"이라고 뜨는 데 쓰이므로 정확히 고른다.
     meeting_id를 비우면 사용자가 지금 앱에서 보고 있는 회의를 읽는다.

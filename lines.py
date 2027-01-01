@@ -37,10 +37,18 @@ def duplicates(session: str, lines: list[dict]) -> list[str]:
     return out
 
 
-def readable(lines: list[dict], hidden) -> list[dict]:
-    """보여줄 줄. 끊겼다 이어질 때 생긴 중복과 숨긴 줄을 빼고 말한 순서로."""
-    once = {l.get("k") or i: l for i, l in enumerate(lines)}
-    return sorted((l for k, l in once.items() if k not in hidden), key=lambda l: l["at"])
+def readable(lines: list[dict], hidden, edits=None) -> list[dict]:
+    """보여줄 줄. 끊겼다 이어질 때 생긴 중복과 숨긴 줄을 빼고, 사람이 고친 것을 입혀 말한 순서로.
+    transcript.js의 spoken과 같은 규칙이다. 한쪽을 고치면 다른 쪽도 고칠 것."""
+    edits, out = edits or {}, []
+    gone = {k for e in edits.values() for k in e.get("with") or []}
+    for k, l in {l.get("k") or i: l for i, l in enumerate(lines)}.items():
+        if k in edits:
+            if edits[k]["text"]:
+                out.append({**l, "text": edits[k]["text"], "who": edits[k]["who"]})
+        elif k not in hidden and k not in gone:
+            out.append(l)
+    return sorted(out, key=lambda l: l["at"])
 
 
 if __name__ == "__main__":
@@ -55,9 +63,16 @@ if __name__ == "__main__":
     # 두 명이 PC 소리를 켜도 한 번만
     both = [line("a", 5, "견적서는 내일 보내 드리겠습니다", "pc", .2), line("b", 5, "견적서는 내일 보내드리겠습니다", "pc", .3)]
     assert len(duplicates("a", both) + duplicates("b", both)) == 1
+    # 채팅은 말과 겹쳐도 지우지 않는다
+    chat = [line("a", 10, "저는 찬성입니다 바로 진행하시죠", lv=.2), line("c", 10, "저는 찬성입니다 바로 진행하시죠", "chat", 0)]
+    assert duplicates("a", chat) == duplicates("c", chat) == []
     # 동시에 다른 말을 하거나, 같은 말을 한참 뒤에 하면 둘 다 남는다
     apart = [line("a", 10, "저는 찬성입니다 바로 진행하시죠"), line("b", 10, "잠깐만요 예산부터 봐야 하지 않을까요"), line("b", 40, "저는 찬성입니다 바로 진행하시죠")]
     assert duplicates("a", apart) == duplicates("b", apart) == []
     assert duplicates("b", [line("a", 10, "네", lv=.2, sec=1), line("b", 14, "네", sec=1)]) == []
     assert [l["text"] for l in readable([line("a", 9, "둘"), line("b", 3, "하나"), line("a", 9, "둘"), line("b", 10, "숨김")], {"b:mic:10"})] == ["하나", "둘"]
+    raw = [line("a", 1, "기어 챌린지"), line("a", 5, "얘기했어요"), line("b", 9, "네"), line("b", 12, "숨김")]
+    fixed = readable(raw, {"b:mic:12"}, {"a:mic:1": {"text": "기여 챌린지 얘기했어요", "who": "지수", "with": ["a:mic:5"]}, "b:mic:9": {"text": "", "who": "b"}})
+    assert [(l["who"], l["text"]) for l in fixed] == [("지수", "기여 챌린지 얘기했어요")]      # 합쳐 고친 줄, 지운 줄, 숨긴 줄
+    assert [l["text"] for l in readable(raw, {"b:mic:12"}, {"b:mic:12": {"text": "살림", "who": "b"}})][-1] == "살림"  # 사람이 고친 줄은 숨기지 않는다
     print("lines OK")

@@ -160,9 +160,10 @@ class App:
             self.work.close()  # 듣던 PC와 끊겼다. 다시 연결되면 그쪽이 이어서 보낸다
 
     def listeners(self, page):
-        """이 회의를 지금 받아쓰고 있는 사람 수"""
+        """이 회의에 받아쓰기, 통화, 채팅으로 들어와 있는 사람 수"""
         states = self.hub.aware["workspace"].states.values()
-        return len({s["user"]["id"] for s in states if s.get("user") and (s.get("now") or {}).get("rec") == page})
+        return len({s["user"]["id"] for s in states if s.get("user") and
+                    page in ((s.get("now") or {}).get("rec"), (s.get("now") or {}).get("call"), (s.get("said") or {}).get("page"))})
 
     def link_to(self, node):
         return self if node == self.cfg["node"] else self.peers.link_to(node)
@@ -180,7 +181,7 @@ class App:
             id, version = p["meeting_id"], self.hub.version.get(p["meeting_id"], 0)
             if self.texts.get(id, (None,))[0] != version:
                 doc = hub.doc(id)
-                lines = readable(doc.get("transcript", type=Array).to_py(), doc.get("hidden", type=Map).to_py())
+                lines = readable(*(doc.get(n, type=t).to_py() for n, t in (("transcript", Array), ("hidden", Map), ("edits", Map))))
                 self.texts[id] = version, xml_text(doc.get("doc", type=XmlFragment)), [{"k": l.get("k"), "who": l.get("who"), "at": l["at"], "text": l["text"]} for l in lines]
                 await asyncio.sleep(0)  # 회의가 많아도 그동안 편집과 통화가 멈추지 않게
             rows.append({"id": id, "title": p["title"], "group": p["group"], "created": p["created"], "notes": self.texts[id][1], "lines": self.texts[id][2]})
@@ -400,8 +401,9 @@ async def ai_meeting(request, q):
     if not page:
         raise ValueError("회의를 찾을 수 없어요")
     doc = app.hub.doc(want)
-    said = readable(doc.get("transcript", type=Array).to_py(), doc.get("hidden", type=Map).to_py())
-    lines = [f"[{fmt(x['at'], '%H:%M')}] {x['who'] + ': ' if x.get('who') else ''}{x['text']}" for x in said]
+    said = readable(*(doc.get(n, type=t).to_py() for n, t in (("transcript", Array), ("hidden", Map), ("edits", Map))))
+    flat = lambda s: " ".join(str(s).split())  # 채팅에 줄바꿈을 넣어 남이 한 말처럼 꾸미지 못하게
+    lines = [f"[{fmt(x['at'], '%H:%M')}] {flat(x['who']) + (' (채팅)' if x.get('src') == 'chat' else '') + ': ' if x.get('who') else ''}{flat(x['text'])}" for x in said]
     rec = app.local.get("rec") or {}
     if q.get("purpose") == "read":
         app.ai(request, want, "읽는 중", 15, edit=False)

@@ -52,12 +52,15 @@ export function setPC(next) {
   if (JSON.stringify(workspace.awareness.getLocalState()?.pc) !== JSON.stringify(next)) workspace.awareness.setLocalStateField("pc", next);
 }
 
+/** 채팅을 쳤다고 팀에 알린다. 그 회의를 열어 두지 않은 사람도 알림을 받게 */
+export const announce = (page, text) => workspace.awareness.setLocalStateField("said", { page, text: text.slice(0, 200), at: Date.now() });
+
 export function usePeople() {
   const [, redraw] = useReducer((n) => n + 1, 0);
   useEffect(() => { workspace.awareness.on("change", redraw); return () => workspace.awareness.off("change", redraw); }, []);
   const seen = new Map();
   for (const s of workspace.awareness.getStates().values())
-    if (s.user?.name && s.now) seen.set(s.user.id, { ...s.user, ...s.now, host: s.pc, me: s.user.id === me.id });
+    if (s.user?.name && s.now) seen.set(s.user.id, { ...s.user, ...s.now, host: s.pc, said: s.said, me: s.user.id === me.id });
   return [...seen.values()].sort((a, b) => b.me - a.me || a.name.localeCompare(b.name));
 }
 
