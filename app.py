@@ -17,6 +17,7 @@ from call import Calls
 from lines import readable
 from net import Internet
 from recorder import Tiny, Whisper
+from search import search
 from sync import ROOM, Conn, Hub, Peers, make_invite, my_addresses, read_invite, team_id
 
 HERE = Path(__file__).parent  # 설치된 앱에서는 읽기 전용 자료 폴더
@@ -71,6 +72,7 @@ class App:
         self.calls = Calls(self, my_addresses)
         self.listen = self.work = None  # 이 PC가 듣는 회의 / 이 PC의 모델로 받아쓰는 회의
         self.loop, self.quit = None, None
+        self.window = self.tray = None
         self.model = {"state": "ready" if self.model_.path.exists() else "missing"}
 
     @staticmethod
@@ -93,7 +95,7 @@ class App:
     async def open_team(self):
         await self.close_team()
         t = self.team
-        self.hub = Hub(HOME / "teams" / t["id"])
+        self.hub, self.texts = Hub(HOME / "teams" / t["id"]), {}
         self.local["peers"] = 0
         self.local["model"] = self.model
         self.local["node"] = self.cfg["node"]
@@ -171,19 +173,68 @@ class App:
         else:
             self.peers.send_audio(node, msg)
 
+    # --- 찾기 ---
+    async def find(self, query):
+        hub, rows = self.hub, []
+        for p in self.pages():
+            id, version = p["meeting_id"], self.hub.version.get(p["meeting_id"], 0)
+            if self.texts.get(id, (None,))[0] != version:
+                doc = hub.doc(id)
+                lines = readable(doc.get("transcript", type=Array).to_py(), doc.get("hidden", type=Map).to_py())
+                self.texts[id] = version, xml_text(doc.get("doc", type=XmlFragment)), [{"k": l.get("k"), "who": l.get("who"), "at": l["at"], "text": l["text"]} for l in lines]
+                await asyncio.sleep(0)  # 회의가 많아도 그동안 편집과 통화가 멈추지 않게
+            rows.append({"id": id, "title": p["title"], "group": p["group"], "created": p["created"], "notes": self.texts[id][1], "lines": self.texts[id][2]})
+        return await asyncio.to_thread(search, rows, query)
+
+    # --- 알림 ---
+    def notify(self, title, text, page):
+        """다른 창을 보고 있을 때 윈도우 알림을 띄운다. 누르면 앱이 그 회의를 연다."""
+        if not self.window or not self.window.native:
+            return
+        import ctypes
+        import clr
+        clr.AddReference("System.Windows.Forms")
+        from System import Action
+        from System.Windows.Forms import FormWindowState, NotifyIcon, ToolTipIcon
+        form = self.window.native
+
+        def open_page(*_):
+            if form.WindowState == FormWindowState.Minimized:
+                form.WindowState = FormWindowState.Normal
+            form.Activate()
+            self.loop.call_soon_threadsafe(self.show_page, self.tray_page)
+
+        def show():
+            if not self.tray:
+                self.tray = NotifyIcon()
+                self.tray.Icon, self.tray.Text = form.Icon, "회의록"
+                self.tray.BalloonTipClicked += open_page
+                self.tray.Click += open_page
+                form.FormClosed += lambda *_: self.tray.Dispose()
+            self.tray_page, self.tray.Visible = page, True
+            self.tray.ShowBalloonTip(8000, title, text, getattr(ToolTipIcon, "None"))
+            ctypes.windll.user32.FlashWindow(form.Handle.ToInt64(), True)  # 집중 모드로 알림이 막혀도 작업 표시줄은 깜빡인다
+        form.BeginInvoke(Action(show))
+
+    def show_page(self, page):
+        self.local["goto"] = page
+
     # --- AI ---
-    def ai(self, request, page, act):
+    def ai(self, request, page, act, seconds, edit=True):
+        """누구의 AI가 무엇을 하는지 팀에 보여준다. edit이면 문서 위에도 띄운다. 끝났다는 신호가 없을 수 있어 seconds 뒤 지운다."""
         raw = urllib.parse.unquote(request.headers.get("x-ai", ""))
         name = "클로드" if "claude" in raw.lower() else "GPT" if re.search("codex|openai|chatgpt", raw, re.I) else raw[:20] or "AI"
         if self.ai_timer:
             self.ai_timer.cancel()
-        self.local["ai"] = {"name": name, "page": page, "act": act} if act else None
-        # 읽기만 하고 저장을 안 하면 표시가 영영 남으므로 3분 뒤 지운다
-        self.ai_timer = self.loop.call_later(180, lambda: self.local.update({"ai": None})) if act else None
+        self.local["ai"] = {"name": name, "page": page, "act": act, "edit": edit}
+        self.ai_timer = self.loop.call_later(seconds, lambda: self.local.update({"ai": None}))
+        return name
 
     def pages(self):
         pages = self.hub.doc("workspace").get("pages", type=Map).to_py()
-        rows = [{"meeting_id": i, "title": p.get("title") or "제목 없음", "created": p.get("created", 0)}
+        names = self.hub.doc("workspace").get("groups", type=Map).to_py()
+        rows = [{"meeting_id": i, "title": p.get("title") or "제목 없음", "created": p.get("created", 0),
+                 "group": (names.get(p.get("group")) or {}).get("name", "")}
                 for i, p in pages.items() if ROOM.match(i) and not p.get("trashed")]
         return sorted(rows, key=lambda r: -r["created"])
 
@@ -258,7 +309,12 @@ async def record(_, b):
         if not any(p["meeting_id"] == b["page"] for p in app.pages()):
             raise ValueError("없는 회의예요")
         if app.listen and not app.listen.task.done():
-            raise ValueError("이미 받아쓰는 중이에요")
+            if not b.get("replace"):
+                raise ValueError("이미 받아쓰는 중이에요")
+            app.listen.stop()  # 앞 회의의 마지막 말까지 적고 넘어간다
+            await asyncio.wait([app.listen.task], timeout=30)
+            if not app.listen.task.done():
+                raise ValueError("앞 회의를 아직 마무리하는 중이에요. 잠시 뒤 다시 눌러 주세요")
         check_worker(b["engine"], b["worker"])
         app.listen = session.Listen(app, b["page"], {"mic": str(b["name"]), "pc": "외부"}, b["engine"], b["worker"], mic=b.get("mic", True), pc=bool(b["pc"]))
     elif app.listen:
@@ -309,6 +365,17 @@ async def worker(_, b):
 
 
 @api
+async def find(_, b):
+    return await app.find(str(b["q"]))
+
+
+@api
+async def notify(_, b):
+    app.notify(str(b["title"])[:60], str(b["text"])[:200], str(b["page"]))
+    return {"ok": True}
+
+
+@api
 async def model(_, b):
     if app.model["state"] == "missing":
         app.model_task = asyncio.create_task(app.get_model())
@@ -336,7 +403,10 @@ async def ai_meeting(request, q):
     said = readable(doc.get("transcript", type=Array).to_py(), doc.get("hidden", type=Map).to_py())
     lines = [f"[{fmt(x['at'], '%H:%M')}] {x['who'] + ': ' if x.get('who') else ''}{x['text']}" for x in said]
     rec = app.local.get("rec") or {}
-    app.ai(request, want, "정리하는 중")
+    if q.get("purpose") == "read":
+        app.ai(request, want, "읽는 중", 15, edit=False)
+    else:
+        app.ai(request, want, "정리하는 중", 180)
     return {**page, "created": fmt(page["created"]), "still_recording": rec.get("page") == want and bool(rec.get("state")),
             "notes": xml_text(doc.get("doc", type=XmlFragment)), "transcript": "\n".join(lines)}
 
@@ -348,10 +418,10 @@ async def ai_summary(request, b):
         raise ValueError("회의를 찾을 수 없어요. get_meeting이 준 meeting_id를 쓰세요")
     if not md or len(md) > 200_000:
         raise ValueError("정리본이 비었거나 너무 길어요")
-    app.ai(request, page, "정리본 쓰는 중")
+    name = app.ai(request, page, "문서에 쓰는 중", 30)
     # 마크다운 -> 문서 변환은 편집기가 가장 정확하므로 창에 맡기고, 창이 처리하면 지워진다
     inbox, key = app.hub.doc("local").get("inbox", type=Map), secrets.token_hex(6)
-    inbox[key] = {"page": page, "markdown": md}
+    inbox[key] = {"page": page, "markdown": md, "ai": name}
     try:
         for _ in range(200):
             await asyncio.sleep(.1)
@@ -361,7 +431,7 @@ async def ai_summary(request, b):
             del inbox[key]
             raise ValueError("앱 창이 응답하지 않아 저장하지 못했어요")
     finally:
-        app.ai(request, page, None)
+        app.ai(request, page, "문서에 쓰는 중", 3)  # 순식간에 끝나도 사람이 알아볼 만큼은 보이게
     return {"ok": True}
 
 
@@ -413,7 +483,7 @@ def with_headers(inner):
 web = with_headers(Starlette(routes=[
     Route("/", index), WebSocketRoute("/ws/{room}", ws),
     Route("/api/state", state), Route("/api/team", team, methods=["POST"]),
-    Route("/api/record", record, methods=["POST"]), Route("/api/call", call, methods=["POST"]), Route("/api/switch", switch, methods=["POST"]), Route("/api/worker", worker, methods=["POST"]), Route("/api/model", model, methods=["POST"]), Route("/api/connect-ai", connect, methods=["POST"]),
+    Route("/api/record", record, methods=["POST"]), Route("/api/find", find, methods=["POST"]), Route("/api/notify", notify, methods=["POST"]), Route("/api/call", call, methods=["POST"]), Route("/api/switch", switch, methods=["POST"]), Route("/api/worker", worker, methods=["POST"]), Route("/api/model", model, methods=["POST"]), Route("/api/connect-ai", connect, methods=["POST"]),
     Route("/api/ai/meetings", ai_meetings), Route("/api/ai/meeting", ai_meeting),
     Route("/api/ai/summary", ai_summary, methods=["POST"]),
     Mount("/", StaticFiles(directory=HERE / "web/dist", check_dir=False)),
@@ -476,7 +546,7 @@ def run():
         return
     import webview
     webview.settings["OPEN_EXTERNAL_LINKS_IN_BROWSER"] = True
-    webview.create_window("회의록", url, width=1280, height=820, min_size=(760, 520), text_select=True)
+    app.window = webview.create_window("회의록", url, width=1280, height=820, min_size=(760, 520), text_select=True)
     webview.start(private_mode=False, storage_path=str(HOME / "webview"))
     app.loop.call_soon_threadsafe(app.quit.set)
     thread.join()

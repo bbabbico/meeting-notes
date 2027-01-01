@@ -41,6 +41,7 @@ class Hub:
     def __init__(self, folder: Path):
         self.folder, self.docs, self.aware = folder, {}, {}
         self.conns, self.dirty, self._subs = set(), set(), []
+        self.version = {}  # 방마다 바뀐 횟수. 검색이 읽어 둔 글을 다시 읽을지 판단한다
         folder.mkdir(parents=True, exist_ok=True)
         for name in ["local", "workspace", *(p.stem for p in folder.glob("*.ydoc"))]:
             self.doc(name)
@@ -75,6 +76,7 @@ class Hub:
     def _changed(self, room, update):
         if update == b"\x00\x00":
             return
+        self.version[room] = self.version.get(room, 0) + 1
         if room != "local":
             self.dirty.add(room)
         for c in self._targets(room):

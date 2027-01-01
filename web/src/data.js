@@ -14,6 +14,8 @@ export function openRoom(name) {
 export const local = openRoom("local");
 export const workspace = openRoom("workspace");
 export const pages = workspace.doc.getMap("pages");
+export const groups = workspace.doc.getMap("groups"); // 그룹 id -> {name, created}. 회의는 pages의 group에 그룹 id를 갖는다
+export const newId = () => Array.from(crypto.getRandomValues(new Uint8Array(12)), (n) => (n % 36).toString(36)).join("");
 export const status = local.doc.getMap("s");
 
 export function useY(type) {
@@ -68,9 +70,14 @@ export const makeEditor = (room) => BlockNoteEditor.create(withCollaboration({
 const print = (blocks) => JSON.stringify(blocks.map(({ id, ...b }) => b));
 
 /** AI 정리본을 문서에 넣는다. 지난 AI 정리본은 바꿔 끼우되, 사람이 손댔으면 그대로 두고 아래에 새로 붙인다. */
-export function applySummary(editor, doc, markdown) {
+export function applySummary(editor, doc, { markdown, ai }) {
   const meta = doc.getMap("meta");
   const blocks = editor.tryParseMarkdownToBlocks(markdown);
+  let todo = false; // AI가 형식을 바꿔 써도 "할 일" 아래 목록은 언제나 체크박스로
+  for (const b of blocks) {
+    if (b.type === "heading") todo = b.content.some((c) => c.text?.includes("할 일"));
+    else if (todo && b.type === "bulletListItem") { b.type = "checkListItem"; b.props = { ...b.props, checked: false }; }
+  }
   const prev = meta.get("ai");
   const old = prev?.ids.map((id) => editor.getBlock(id));
   const isBlank = editor.document.every((b) => b.type === "paragraph" && !b.content.length && !b.children.length);
@@ -79,7 +86,7 @@ export function applySummary(editor, doc, markdown) {
   else if (isBlank) added = editor.replaceBlocks(editor.document, blocks).insertedBlocks;
   else added = editor.insertBlocks(blocks, editor.document.at(-1), "after");
   const ids = added.map((b) => b.id);
-  meta.set("ai", { ids, print: print(ids.map((id) => editor.getBlock(id))) });
+  meta.set("ai", { ids, print: print(ids.map((id) => editor.getBlock(id))), name: ai, user: me.name, at: Date.now() });
 }
 
 const wait = (ms) => new Promise((r) => setTimeout(r, ms));
@@ -95,14 +102,14 @@ export function useInbox(openRef) {
       taken.add(key);
       busy.current = busy.current.then(async () => {
         const open = openRef.current;
-        if (open?.room.name === job.page) applySummary(open.editor, open.room.doc, job.markdown);
+        if (open?.room.name === job.page) applySummary(open.editor, open.room.doc, job);
         else {
           const room = openRoom(job.page);
           await new Promise((r) => room.provider.once("sync", r));
           const editor = makeEditor(room), div = document.createElement("div");
           editor.mount(div);
           await wait(100);
-          applySummary(editor, room.doc, job.markdown);
+          applySummary(editor, room.doc, job);
           await wait(500);
           editor.unmount();
           room.close();

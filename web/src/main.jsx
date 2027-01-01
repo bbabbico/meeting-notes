@@ -5,13 +5,13 @@ import { useEffect, useRef, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BlockNoteView } from "@blocknote/mantine";
 import {
-  RiAddLine, RiArrowGoBackLine, RiCloseLine, RiDeleteBinLine, RiFileTextLine, RiMicLine, RiSparkling2Line,
+  RiAddLine, RiCloseLine, RiMicLine, RiSparkling2Line,
   RiStopFill, RiTeamLine, RiExpandUpDownLine, RiSideBarLine, RiLogoutBoxRLine, RiMicOffLine, RiVolumeUpLine, RiVolumeMuteLine, RiPhoneLine, RiPhoneFill,
 } from "react-icons/ri";
 import { useCall } from "./call.js";
-import { api, local, makeEditor, me, openRoom, pages, rename, setActivity, setPC, status, useInbox, usePeople, useY, workspace } from "./data.js";
+import { Avatar, MeetingList, titleOf } from "./sidebar.jsx";
+import { api, local, makeEditor, me, newId, openRoom, pages, rename, setActivity, setPC, status, useInbox, usePeople, useY, workspace } from "./data.js";
 
-const titleOf = (p) => p?.title || "제목 없음";
 const dark = matchMedia("(prefers-color-scheme: dark)");
 
 function doing(p, all, page) {
@@ -23,10 +23,6 @@ function doing(p, all, page) {
   if (p.act === "idle") return "자리 비움";
   return p.page ? (where ? where.replace("에서 ", " ") : "이 문서 ") + "보는 중" : "둘러보는 중";
 }
-
-const Avatar = ({ p, size = 22 }) => (
-  <span className={"avatar" + (p.act === "idle" ? " idle" : "")} style={{ "--c": p.color, width: size, height: size, fontSize: size * .5 }} title={p.name}>{[...p.name][0]}</span>
-);
 
 function App() {
   const all = useY(pages), s = useY(status), people = usePeople();
@@ -46,13 +42,41 @@ function App() {
   const callers = people.filter((p) => p.call && p.call === (callPage ?? current) && p.host);
   const call = useCall({ me: s.node ?? "", others: callPage ? callers.filter((p) => !p.me).map((p) => p.host.node).sort() : [], mic, deaf, onError: setError });
   const setMic = (on) => { setMicState(on); if (rec) run(api("switch", { track: "mic", on })); };
-  const joinCall = () => run(call.join().then(() => { if (!rec) setMicState(true); setDeaf(false); setCallPage(current); }));
-  const leaveCall = () => { setCallPage(null); run(call.leave()); };
-  const go = (id) => { setPage(id); id ? localStorage.setItem("page", id) : localStorage.removeItem("page"); };
+  const leaveCall = () => { setCallPage(null); return run(call.leave()); };
+  // 한 번에 한 회의: 다른 회의에서 통화나 받아쓰기를 시작하면 앞 회의의 둘 다 끝낸다
+  const other = (rec && rec.page !== current && rec.page) || (call.on && callPage !== current && callPage) || null;
+  const joinCall = () => run((async () => {
+    if (call.on) await leaveCall();
+    if (rec && rec.page !== current) await api("record", { on: false });
+    await call.join();
+    if (rec?.page !== current) setMicState(true);
+    setDeaf(false); setCallPage(current);
+  })());
+  const [jump, setJump] = useState(null); // 찾기에서 고른 줄로 이동
+  const go = (id, hit) => { setJump(hit ? { ...hit, page: id } : null); if (hit?.kind === "said") setPanel(true); setPage(id); id ? localStorage.setItem("page", id) : localStorage.removeItem("page"); };
   const leave = () => { if (callPage === current) leaveCall(); if (rec?.page === current) run(api("record", { on: false })); go(null); };
   const run = (job) => job.catch((e) => setError(e.message));
   const loadTeam = () => run(api("state").then(setTeam));
   useEffect(() => { loadTeam(); }, []);
+
+  // 누군가 받아쓰거나 통화하고 있는 회의
+  const live = new Set(people.flatMap((p) => [p.rec, p.call]).filter((id) => id && all[id] && !all[id].trashed));
+  const [news, setNews] = useState([]), seen = useRef({ live: new Set(), ended: {} });
+  useEffect(() => {
+    const { live: before, ended } = seen.current, now = Date.now();
+    for (const id of before) if (!live.has(id)) ended[id] = now;
+    for (const id of live) {
+      if (before.has(id) || now - (ended[id] ?? 0) < 60000) continue; // 잠깐 끊겼다 이어진 것은 알리지 않는다
+      const inIt = people.filter((p) => p.rec === id || p.call === id), who = inIt.find((p) => !p.me);
+      if (!who || inIt.some((p) => p.me)) continue;
+      const what = who.rec === id ? "회의를" : "통화를";
+      setNews((n) => [...n.filter((x) => x.id !== id), { id, name: who.name, what }]);
+      if (!document.hasFocus()) api("notify", { title: `${who.name} 님이 ${what} 시작했어요`, text: `${titleOf(all[id])} · 누르면 들어가요`, page: id }).catch(() => {});
+    }
+    seen.current.live = live;
+  }, [[...live].join(), people.length]);
+  const shown = news.filter((n) => live.has(n.id) && n.id !== current);
+  useEffect(() => { if (s.goto) { go(s.goto); status.delete("goto"); } }, [s.goto]); // 윈도우 알림을 눌렀다
 
   // AI가 "지금 보고 있는 회의"를 알 수 있게
   useEffect(() => { const f = () => status.set("viewing", current); local.provider.synced ? f() : local.provider.once("sync", f); }, [current]);
@@ -75,13 +99,12 @@ function App() {
     typing.current = setTimeout(() => setAct({ act: "viewing" }), 3000);
   };
 
-  const create = () => {
-    const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), (n) => (n % 36).toString(36)).join("");
-    pages.set(id, { title: "", created: Date.now() });
+  const create = (group) => {
+    const id = newId();
+    pages.set(id, { title: "", created: Date.now(), ...(group ? { group } : {}) });
     go(id);
   };
   const update = (id, patch) => pages.set(id, { ...pages.get(id), ...patch });
-  const trashed = Object.entries(all).filter(([, p]) => p.trashed);
   const helpers = people.filter((p) => p.ai);
   const teamName = team?.teams.find((t) => t.id === team.current)?.name ?? "";
 
@@ -92,29 +115,10 @@ function App() {
           <button className="team" onClick={() => setDialog("team")}>
             <span className="teamIcon">{[...teamName][0]}</span><b>{teamName}</b><RiExpandUpDownLine />
           </button>
-          <button className="row" onClick={create}><RiAddLine />새 회의</button>
+          <button className="row" onClick={() => create()}><RiAddLine />새 회의</button>
           <button className="row" onClick={() => setDialog("ai")}><RiSparkling2Line />AI 연결</button>
 
-          <h2>회의</h2>
-          <nav>
-            {list.map(([id, p]) => (
-              <div key={id} className={"row page" + (id === current ? " on" : "")}>
-                <button onClick={() => go(id)} aria-current={id === current ? "page" : undefined}><RiFileTextLine /><span>{titleOf(p)}</span></button>
-                {people.some((x) => x.rec === id) && <i className="dot" title="받아쓰는 중" />}
-                <span className="stack">{people.filter((x) => !x.me && x.page === id).slice(0, 3).map((x) => <Avatar key={x.id} p={x} size={16} />)}</span>
-                <button className="icon" aria-label={`${titleOf(p)} 휴지통으로`} title="휴지통으로" disabled={people.some((x) => x.rec === id)} onClick={() => update(id, { trashed: true })}><RiDeleteBinLine /></button>
-              </div>
-            ))}
-            {trashed.length > 0 && (
-              <details>
-                <summary>휴지통 {trashed.length}</summary>
-                {trashed.map(([id, p]) => (
-                  <div key={id} className="row page"><span className="name">{titleOf(p)}</span>
-                    <button className="icon show" aria-label={`${titleOf(p)} 되살리기`} title="되살리기" onClick={() => update(id, { trashed: false })}><RiArrowGoBackLine /></button></div>
-                ))}
-              </details>
-            )}
-          </nav>
+          <MeetingList {...{ all, current, people, live, go, create }} />
 
           <section className="people" aria-label="함께 있는 사람">
             <h2>{s.offline ? "연결 안 됨" : s.peers ? `다른 앱 ${s.peers}대와 연결됨` : "지금은 혼자예요"}</h2>
@@ -137,30 +141,49 @@ function App() {
           <button className="icon show" aria-label="사이드바 접기/펴기" onClick={() => setSide(!side)}><RiSideBarLine /></button>
           <span className="crumb">{current && titleOf(all[current])}</span>
           <span className="stack">{people.filter((p) => p.page === current && current).map((p) => <Avatar key={p.id} p={p} size={24} />)}</span>
+          {rec && rec.page !== current && (
+            <span className="elsewhere" role="group" aria-label="다른 회의를 받아쓰는 중">
+              <i className="dot" /><button className="link" title="받아쓰는 회의로 가기" onClick={() => go(rec.page)}>{titleOf(all[rec.page])}</button>
+              {rec.state === "recording" ? <button className="stop" onClick={() => run(api("record", { on: false }))}><RiStopFill />멈추기</button> : <small>마무리 중</small>}
+            </span>
+          )}
           {call.on ? (
             <span className="callbar" role="group" aria-label="통화">
-              <b>{callers.length > 1 ? `통화 ${callers.length}명` : "기다리는 중"}</b>
+              <b>{callPage !== current && <><button className="link" title="통화 중인 회의로 가기" onClick={() => go(callPage)}>{titleOf(all[callPage])}</button> </>}{callers.length > 1 ? `통화 ${callers.length}명` : "기다리는 중"}</b>
               <MicButton on={mic} set={setMic} />
               <button className={"toggle" + (deaf ? " off" : "")} aria-pressed={deaf} aria-label={deaf ? "소리 켜기" : "소리 끄기"} title={deaf ? "소리 켜기" : "소리 끄기: 통화 상대의 목소리가 안 들려요"} onClick={() => setDeaf(!deaf)}>{deaf ? <RiVolumeMuteLine /> : <RiVolumeUpLine />}</button>
               <button className="hang" onClick={leaveCall}><RiPhoneFill />끊기</button>
             </span>
-          ) : current && <button className={"text" + (callers.length ? " ring" : "")} onClick={joinCall}><RiPhoneLine />{callers.length ? `통화 참여 (${callers.length}명)` : "통화"}</button>}
-          <button className="text" onClick={() => setDialog("team")}><RiTeamLine />초대</button>
-          <button className={"text" + (panel ? " on" : "")} aria-pressed={panel} onClick={() => setPanel(!panel)}><RiMicLine />받아쓰기</button>
+          ) : null}
+          {current && (!call.on || callPage !== current) && (() => {
+            const n = people.filter((p) => p.call === current).length;
+            return <button className={"text" + (n ? " ring" : "")} title={other ? `‘${titleOf(all[other])}’ 회의를 끝내고 여기서 통화해요` : "음성 통화"} onClick={joinCall}><RiPhoneLine />{n ? `통화 참여 (${n}명)` : other ? "여기서 통화" : "통화"}</button>;
+          })()}
+          <button className="text" title="초대와 팀" onClick={() => setDialog("team")}><RiTeamLine />초대</button>
+          <button className={"text" + (panel ? " on" : "")} aria-pressed={panel} title="받아쓰기 접기/펴기" onClick={() => setPanel(!panel)}><RiMicLine />받아쓰기</button>
           {current && <button className="text" title="내 받아쓰기를 멈추고 나가요. 다른 사람은 계속할 수 있어요." onClick={leave}><RiLogoutBoxRLine />나가기</button>}
         </header>
         {current ? (
           <Page key={current} id={current} p={all[current]} update={update} open={open} onType={onType} panel={panel} people={people}
-            rec={s.rec} local={s} run={run} mic={mic} setMic={setMic} inCall={call.on} live={call.live} onAI={() => setDialog("ai")} />
+            rec={s.rec} local={s} run={run} mic={mic} setMic={setMic} inCall={call.on} live={call.live} jump={jump?.page === current ? jump : null} other={other} otherTitle={other && titleOf(all[other])} leaveCall={leaveCall} go={go} onAI={() => setDialog("ai")} />
         ) : (
           <div className="empty"><h1>{list.length ? "회의를 골라 주세요" : "첫 회의를 만들어 보세요"}</h1>
-            <p>받아적은 말과 함께 쓰는 문서가 한곳에 모여요.</p><button className="primary" onClick={create}><RiAddLine />새 회의</button></div>
+            <p>받아적은 말과 함께 쓰는 문서가 한곳에 모여요.</p><button className="primary" onClick={() => create()}><RiAddLine />새 회의</button></div>
         )}
       </main>
 
       {dialog === "name" && <NameDialog onClose={() => setDialog(null)} />}
       {dialog === "team" && team && <TeamDialog team={team} net={s.net} routes={s.routes ?? {}} people={people} reload={loadTeam} onClose={() => setDialog(null)} />}
       {dialog === "ai" && <AIDialog onClose={() => setDialog(null)} />}
+      {shown.length > 0 && (
+        <div className="news" role="status">
+          {shown.map((n) => (
+            <div key={n.id}><i className="dot" /><span><b>{n.name}</b> 님이 {n.what} 시작했어요<small>{titleOf(all[n.id])}</small></span>
+              <button className="primary" onClick={() => go(n.id)}>들어가기</button>
+              <button className="icon show" aria-label="알림 닫기" onClick={() => setNews((x) => x.filter((y) => y.id !== n.id))}><RiCloseLine /></button></div>
+          ))}
+        </div>
+      )}
       {error && <div className="toast" role="alert">{error}<button className="icon show" aria-label="닫기" onClick={() => setError(null)}><RiCloseLine /></button></div>}
     </div>
   );
@@ -176,11 +199,49 @@ function Page(props) {
   return ready ? <Opened {...props} {...ready} /> : <div className="body" />;
 }
 
-function Opened({ id, p, update, open, onType, panel, people, rec, local, run, onAI, room, editor, ...sound }) {
+function flash(el) {
+  el.scrollIntoView({ block: "center" });
+  el.classList.remove("found"); void el.offsetWidth; el.classList.add("found");
+}
+
+function Opened({ id, p, update, open, onType, panel, people, rec, local, run, onAI, room, editor, jump, ...sound }) {
   const title = useRef(null);
   const [theme, setTheme] = useState(dark.matches ? "dark" : "light");
   useEffect(() => { open.current = { room, editor }; if (!p.title) title.current.focus(); }, []);
   useEffect(() => { const f = () => setTheme(dark.matches ? "dark" : "light"); dark.addEventListener("change", f); return () => dark.removeEventListener("change", f); }, []);
+
+  // AI가 고치는 중이면 알리고, 다 쓰면 어디를 썼는지 잠깐 칠한다
+  const done = useY(room.doc.getMap("meta")).ai, working = people.filter((x) => x.ai?.edit && x.ai.page === id);
+  useEffect(() => {
+    if (!done?.at || Date.now() - done.at > 10000) return;
+    const t = setTimeout(() => {
+      const ranges = done.ids.flatMap((b) => { const el = document.querySelector(`.bn-editor [data-id="${b}"]`); if (!el) return []; const r = new Range(); r.selectNodeContents(el); return [r]; });
+      CSS.highlights.set("written", new Highlight(...ranges));
+      if (ranges[0]) { const top = ranges[0].startContainer.getBoundingClientRect().top; if (top < 0 || top > innerHeight - 80) ranges[0].startContainer.scrollIntoView({ block: "center", behavior: "smooth" }); }
+    }, 200);
+    const off = setTimeout(() => CSS.highlights.delete("written"), 6000);
+    return () => { clearTimeout(t); clearTimeout(off); CSS.highlights.delete("written"); };
+  }, [done?.at]);
+
+  useEffect(() => {
+    if (jump?.kind !== "note") return;
+    const t = setTimeout(() => { // 편집기가 그려진 다음
+      const word = jump.cut[1], el = [...document.querySelectorAll(".bn-block-content")].find((x) => x.textContent.includes(word));
+      if (!el) return;
+      el.scrollIntoView({ block: "center" });
+      // 편집기는 자기 글에 밖에서 붙인 class를 지우므로, 글을 안 건드리는 방법으로 칠한다
+      const walk = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      for (let n; (n = walk.nextNode());) {
+        const i = n.data.indexOf(word);
+        if (i < 0) continue;
+        const range = new Range();
+        range.setStart(n, i); range.setEnd(n, i + word.length);
+        CSS.highlights.set("found", new Highlight(range));
+      }
+    }, 150);
+    const off = setTimeout(() => CSS.highlights.delete("found"), 4000);
+    return () => { clearTimeout(t); clearTimeout(off); CSS.highlights.delete("found"); };
+  }, [jump]);
 
   const typed = () => {
     let heading = "";
@@ -196,17 +257,21 @@ function Opened({ id, p, update, open, onType, panel, people, rec, local, run, o
   return (
     <div className="body">
       <div className="doc">
+        {working.length > 0 && (
+          <div className="aiBar" role="status">{working.map((x) => <p key={x.id}><RiSparkling2Line /><span><b>{x.me ? "내" : `${x.name} 님의`} {x.ai.name}</b>{x.ai.act === "문서에 쓰는 중" ? "가 정리한 내용을 쓰고 있어요" : "가 이 회의를 정리하고 있어요"}</span></p>)}</div>
+        )}
         <div className="sheet">
           <textarea ref={title} className="title" rows={1} aria-label="회의 제목" placeholder="제목 없음" value={p.title}
             onChange={(e) => { update(id, { title: e.target.value.replace(/\n/g, "") }); onType("제목"); }}
             onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); editor.focus(); } }} />
-          <p className="meta">{new Date(p.created).toLocaleString("ko", { dateStyle: "long", timeStyle: "short" })}</p>
+          <p className="meta">{new Date(p.created).toLocaleString("ko", { dateStyle: "long", timeStyle: "short" })}
+            {done?.at && <span className="by"><RiSparkling2Line />{done.user} 님의 {done.name}가 {new Date(done.at).toLocaleString("ko", { month: "long", day: "numeric", hour: "2-digit", minute: "2-digit", hour12: false })}에 정리함</span>}</p>
           <div onKeyDown={(e) => { if (!e.ctrlKey && !e.metaKey && (e.key.length === 1 || ["Enter", "Backspace", "Delete", "Process"].includes(e.key))) typed(); }} onInput={typed}>
             <BlockNoteView editor={editor} theme={theme} />
           </div>
         </div>
       </div>
-      {panel && <Transcript id={id} room={room} rec={rec} local={local} people={people} run={run} onAI={onAI} {...sound} />}
+      {panel && <Transcript id={id} room={room} rec={rec} local={local} people={people} run={run} onAI={onAI} jump={jump} {...sound} />}
     </div>
   );
 }
@@ -247,8 +312,8 @@ function paragraphs(lines) {
   const out = [];
   for (const l of lines) {
     const p = out.at(-1);
-    if (p && p.who === (l.who ?? "") && l.at - p.end < 3000 && p.text.length < 300) { p.text += " " + l.text; p.end = l.end; }
-    else out.push({ key: l.k ?? l.at, who: l.who ?? "", at: l.at, end: l.end ?? l.at, text: l.text });
+    if (p && p.who === (l.who ?? "") && l.at - p.end < 3000 && p.text.length < 300) { p.text += " " + l.text; p.end = l.end; p.ks.push(l.k); }
+    else out.push({ ks: [l.k], key: l.k ?? l.at, who: l.who ?? "", at: l.at, end: l.end ?? l.at, text: l.text });
   }
   return out;
 }
@@ -257,7 +322,7 @@ const MicButton = ({ on, set }) => (
   <button className={"toggle" + (on ? "" : " off")} aria-pressed={!on} aria-label={on ? "마이크 끄기" : "마이크 켜기"} title={on ? "마이크 끄기: 통화와 받아쓰기에서 함께 꺼져요" : "마이크 켜기"} onClick={() => set(!on)}>{on ? <RiMicLine /> : <RiMicOffLine />}</button>
 );
 
-function Transcript({ id, room, rec, local, people, run, onAI, mic, setMic, inCall, live }) {
+function Transcript({ id, room, rec, local, people, run, onAI, mic, setMic, inCall, live, jump, other, otherTitle, leaveCall, go }) {
   const raw = useY(room.doc.getArray("transcript")), hidden = useY(room.doc.getMap("hidden"));
   const lines = paragraphs([...new Map(raw.map((l, i) => [l.k ?? i, l])).values()].filter((l) => !hidden[l.k]).sort((a, b) => a.at - b.at));
   const box = useRef(null), stick = useRef(true);
@@ -270,6 +335,11 @@ function Transcript({ id, room, rec, local, people, run, onAI, mic, setMic, inCa
   const value = mine ? `${mine.engine}@${mine.worker}` : usable.includes(picked) ? picked : usable[0];
   const split = (v) => { const [engine, worker] = v.split("@"); return { engine, worker }; };
   useEffect(() => { if (stick.current) box.current.scrollTop = box.current.scrollHeight; }, [raw.length]);
+  useEffect(() => {
+    if (jump?.kind !== "said") return;
+    const el = [...box.current.querySelectorAll("p[data-k]")].find((x) => x.dataset.k.split(" ").includes(jump.k));
+    if (el) { stick.current = false; flash(el); }
+  }, [jump]);
   const time = (t) => new Date(t).toLocaleTimeString("ko", { hour: "2-digit", minute: "2-digit", hour12: false });
   const pick = (v) => {
     setPicked(v); localStorage.setItem("model", v);
@@ -277,6 +347,10 @@ function Transcript({ id, room, rec, local, people, run, onAI, mic, setMic, inCa
   };
   const models = <Models {...{ id, people, local, run, value }} onPick={pick} />;
   const outside = others.find((p) => p.pc);
+  const start = () => run((async () => {
+    if (other && inCall) await leaveCall();
+    await api("record", { page: id, on: true, name: me.name, pc: pc && !outside, mic: inCall && !other ? mic : (setMic(true), true), ...split(value), replace: !!other });
+  })());
   const external = (
     <label className="check"><input type="checkbox" checked={mine ? !!mine.pc : pc && !outside} disabled={!!outside && !mine?.pc}
       onChange={(e) => { const on = e.target.checked; if (mine) run(api("switch", { track: "pc", on })); setPC(on); localStorage.setItem("pc", on ? "1" : "0"); }} />
@@ -297,11 +371,18 @@ function Transcript({ id, room, rec, local, people, run, onAI, mic, setMic, inCa
           <p className="hint">{engineName(mine, people)}로 적고 있어요. <button className="link" onClick={() => setChanging(!changing)}>{changing ? "닫기" : "바꾸기"}</button></p>
           {changing && models}
           {mine.state === "recording" && external}
-        </>) : rec ? <p className="hint" role="status">이 PC는 다른 회의를 받아쓰는 중이에요.</p> : (<>
+        </>) : rec ? <>
+          <p role="status">이 PC는 <button className="link" onClick={() => go(rec.page)}>{otherTitle}</button> 회의를 받아쓰는 중이에요.</p>
+          {rec.state === "recording" ? <div className="control">
+            <button className="stop" onClick={() => run(api("record", { on: false }))}><RiStopFill />멈추기</button>
+            <button className="primary" onClick={start}><RiMicLine />앞 회의 끝내고 시작</button>
+          </div> : <p className="hint">마지막 말을 적는 중</p>}
+        </> : (<>
           {others.length > 0 && <p role="status"><b>회의가 진행 중이에요.</b> <span className="hint">참여하면 내가 한 말이 내 이름으로 적혀요.</span></p>}
           {models}
           {external}
-          <button className="primary" onClick={() => run(api("record", { page: id, on: true, name: me.name, pc: pc && !outside, mic: inCall ? mic : (setMic(true), true), ...split(value) }))}><RiMicLine />{others.length ? "참여하기" : "받아쓰기 시작"}</button>
+          {other && <p className="hint">시작하면 통화 중인 <button className="link" onClick={() => go(other)}>{otherTitle}</button> 회의에서 나와요.</p>}
+          <button className="primary" onClick={start}><RiMicLine />{other ? "앞 회의 끝내고 시작" : others.length ? "참여하기" : "받아쓰기 시작"}</button>
         </>)}
         {(mine || inCall || others.length > 0) && here.length > 1 && (
           <ul className="members" aria-label="회의 참여자">
@@ -312,7 +393,7 @@ function Transcript({ id, room, rec, local, people, run, onAI, mic, setMic, inCa
       <div className="lines" ref={box} onScroll={(e) => { const b = e.currentTarget; stick.current = b.scrollHeight - b.scrollTop - b.clientHeight < 40; }}>
         {lines.length ? lines.map((l) => {
           const who = people.find((p) => p.name === l.who);
-          return <p key={l.key}><time>{l.who && <b style={{ color: who?.color ?? (l.who === "외부" ? "var(--blue)" : undefined) }}>{l.who}</b>}{time(l.at)}</time>{l.text}</p>;
+          return <p key={l.key} data-k={l.ks.join(" ")}><time>{l.who && <b style={{ color: who?.color ?? (l.who === "외부" ? "var(--blue)" : undefined) }}>{l.who}</b>}{time(l.at)}</time>{l.text}</p>;
         }) : <p className="hint">{mine ? "말을 하면 한 문장이 끝날 때마다 여기에 떠요." : "누가 언제 무슨 말을 했는지 여기에 적혀요. 각자 자기 PC에서 참여하면 이름이 붙어요. 소리는 저장되지 않아요."}{pc && !mine && " 외부 사람에게는 받아쓴다고 미리 알려 주세요."}</p>}
       </div>
       {lines.length > 0 && <p className="tip">클로드나 ChatGPT에 <b>“회의록 정리해줘”</b>라고 하면 왼쪽 문서에 정리돼요. <button onClick={onAI}>AI 연결하기</button></p>}

@@ -8,7 +8,9 @@
   - **외부 사람과 화상회의**: 한 명이 "외부 사람 말도 적기"를 켜면 PC에서 나는 소리를 들어 "외부"로 적는다. 상대방은 앱이 없어도 된다.
 - **음성 통화**: 앱 안에서 바로 통화한다. 통화용 서버 없이 앱끼리의 연결로 목소리를 보낸다(WebRTC, 양 끝에서 암호화).
 - **함께 쓰기**: 중앙 서버가 없다. 앱마다 전체 사본을 갖고, 켜질 때 서로 맞춘 뒤 바뀐 것만 주고받는다.
-- **AI 정리**: API 키 없이 MCP로 연결한다. 정리를 부탁하면 그 회의의 글이 해당 AI 서비스로 전송된다.
+- **그룹**: 회의를 끌어다 놓거나 여러 개 골라 그룹으로 묶는다. 팀원에게도 똑같이 보인다.
+- **찾기와 알림**: 제목, 문서, 받아쓴 말에서 찾고(Ctrl+F) 그 줄로 바로 간다. 팀원이 회의나 통화를 시작하면 앱과 윈도우 알림으로 알려준다.
+- **AI 정리**: API 키 없이 MCP로 연결한다. 정리를 부탁하면 그 회의의 글이 해당 AI 서비스로 전송된다. 누군가의 AI가 문서를 고치는 동안 모두의 화면에 표시되고, 누구의 AI가 언제 정리했는지 남는다.
 
 ## 설치
 
@@ -23,6 +25,7 @@
 
 **초대**에서 코드를 복사해 보낸다. 코드를 가진 사람은 그 팀의 모든 회의를 보고 고칠 수 있으니 비밀번호처럼 다룬다.
 
+- 한 사람은 한 번에 한 회의만 한다. 다른 회의에서 받아쓰기나 통화를 시작하면 앞 회의에서는 나온다. 팀 전체로는 여러 회의를 동시에 할 수 있다.
 - **통화**는 사람마다 직접 이으므로 몇 명 단위 회의에 맞다. 마이크 단추는 통화와 받아쓰기를 함께 끄고, 소리 단추는 통화 상대의 목소리를 끈다.
 - **나가기**는 내 통화와 받아쓰기만 멈추고 회의에서 나온다. 팀에서 빠지려면 **초대 → 팀 나가기**를 누른다.
 - 같은 네트워크에서는 서로 자동으로 찾아 바로 잇는다.
@@ -52,13 +55,14 @@
 
 ```powershell
 .\start.cmd                      # 개발 실행 (먼저 installer\tinyasr.ps1, web에서 npm ci; npm run build)
-.\build.ps1 -Version 0.5.0       # 설치 파일 만들기 (Inno Setup 6, 처음엔 Rust도 필요)
+.\build.ps1 -Version 0.6.1       # 설치 파일 만들기 (Inno Setup 6, 처음엔 Rust도 필요)
 .venv\Scripts\python test_sync.py
 .venv\Scripts\python test_session.py
 .venv\Scripts\python test_call.py
 .venv\Scripts\python test_net.py     # 인터넷 필요
 .venv\Scripts\python recorder.py
 .venv\Scripts\python lines.py
+.venv\Scripts\python search.py
 .venv\Scripts\python connect_ai.py
 ```
 
@@ -70,6 +74,7 @@
 | `call.py` | 음성 통화 패킷 나르기 |
 | `capture.py` | 마이크와 PC 소리 듣기 |
 | `recorder.py` | 말 자르기, 되울림 제거, 받아쓰기 |
+| `search.py` | 회의 찾기 |
 | `lines.py` | 겹친 말 지우기, 말한 순서 |
 | `session.py` | 듣는 PC와 받아쓰는 PC 잇기 |
 | `mcp_server.py` | AI 앱이 부르는 MCP 서버 |

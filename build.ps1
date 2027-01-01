@@ -1,7 +1,8 @@
 # Builds release\meeting-notes-setup-<version>.exe. Needs: uv or Python 3.11, Node.js, Inno Setup 6, and Rust for the first build.
-param([string]$Version = "0.5.0", [string]$Cargo = "cargo", [string]$Iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")
+param([string]$Version = "0.6.1", [string]$Cargo = "cargo", [string]$Iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe")
 $ErrorActionPreference = "Stop"
 Set-Location $PSScriptRoot
+$env:APP_VERSION = $Version
 $work = Join-Path $env:TEMP "mn-build"  # short path: bundled files can exceed the 260 character limit
 function Invoke-Step([scriptblock]$Step) { & $Step; if ($LASTEXITCODE) { throw "failed: $Step" } }
 if (-not (Test-Path .venv)) {
