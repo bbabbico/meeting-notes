@@ -33,6 +33,9 @@ Type: filesandordirs; Name: "{app}\_internal"
 [Files]
 Source: "{#Dist}\*"; DestDir: "{app}"; Flags: recursesubdirs ignoreversion
 
+Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\release\THIRD_PARTY_LICENSES.txt"; DestDir: "{app}"; Flags: ignoreversion
+
 [Icons]
 Name: "{autoprograms}\회의록"; Filename: "{app}\meeting-notes.exe"
 Name: "{autodesktop}\회의록"; Filename: "{app}\meeting-notes.exe"; Tasks: desktop

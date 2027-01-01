@@ -1,8 +1,12 @@
 """마이크 -> 말이 끊기는 곳에서 자르기 -> Whisper -> on_text(시각, 문장). 소리는 이 PC 밖으로 안 나간다."""
-import logging, os, queue, threading, time, wave
+import logging, os, queue, sys, threading, time, types, wave
 from pathlib import Path
 
 import numpy as np
+
+# faster-whisper는 음성 "파일"을 열 때만 PyAV를 쓰는데 우리는 마이크 데이터를 바로 넘긴다.
+# PyAV에는 GPL 코덱(x264/x265)이 들어 있어 설치 파일에서 빼고 빈 모듈로 대신한다.
+sys.modules.setdefault("av", types.ModuleType("av"))
 
 log = logging.getLogger("recorder")
 SR = 16000

@@ -10,6 +10,7 @@ if (-not (Test-Path .venv)) {
 }
 if (-not (Test-Path web\node_modules)) { Invoke-Step { npm --prefix web ci } }
 Invoke-Step { npm --prefix web run build }
+Invoke-Step { .venv\Scripts\python installer\licenses.py }
 Invoke-Step { .venv\Scripts\python -m PyInstaller --noconfirm --log-level WARN --distpath $work\dist --workpath $work\build installer\app.spec }
 Invoke-Step { & $Iscc /Qp "/DAppVersion=$Version" "/DDist=$work\dist\meeting-notes" installer\setup.iss }
 Get-Item "release\meeting-notes-setup-$Version.exe"

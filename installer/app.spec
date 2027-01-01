@@ -2,7 +2,7 @@
 import os
 from PyInstaller.utils.hooks import collect_data_files
 root = os.path.dirname(SPECPATH)
-opts = dict(pathex=[root], excludes=["tkinter", "pytest", "setuptools"])
+opts = dict(pathex=[root], excludes=["av", "tkinter", "pytest", "setuptools"])
 gui = Analysis([os.path.join(root, "app.py")], datas=[(os.path.join(root, "web", "dist"), "web/dist"), *collect_data_files("faster_whisper")],
                hiddenimports=["uvicorn.loops.auto", "uvicorn.protocols.http.auto", "uvicorn.protocols.websockets.auto"], **opts)
 mcp = Analysis([os.path.join(root, "mcp_server.py")], **opts)

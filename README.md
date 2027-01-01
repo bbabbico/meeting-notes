@@ -25,6 +25,10 @@
 
 회의와 설정은 `%USERPROFILE%\.meeting-notes`에 있고, 앱을 지워도 남는다.
 
+## 라이선스
+
+[MIT](LICENSE). 설치 파일에 함께 들어가는 오픈소스의 라이선스는 설치 폴더의 `THIRD_PARTY_LICENSES.txt`에 있다. 편집기 [BlockNote](https://github.com/TypeCellOS/BlockNote)는 MPL-2.0이며 고치지 않고 그대로 쓴다.
+
 ## 개발
 
 ```powershell
